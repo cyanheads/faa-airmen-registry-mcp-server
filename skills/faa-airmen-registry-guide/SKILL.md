@@ -4,17 +4,19 @@ description: Gates for faa_airmen_* lookups in the FAA releasable airmen snapsho
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.1"
+  version: "1.2"
 ---
 
 ## Scope
 
-These tools report what one monthly FAA releasable snapshot lists for a named person. They don't verify anything.
+These tools report what one monthly FAA releasable snapshot lists for a person or a group.
 
 - Word findings as listings: "listed in the FAA releasable airmen snapshot for `<provenance.snapshotMonth>`", never "verified", "current", or "licensed". When `provenance.stale` is true, say the snapshot is older than the operator's freshness threshold.
 - For an authoritative answer, such as a hiring, insurance, or legal decision or a miss the user disputes, point the user to the FAA's own airmen certification services (https://www.faa.gov/licenses_certificates/airmen_certification).
 - The records carry names, state, region, country, certificate types and levels, ratings, type ratings, and a legacy expiry field. They carry no certificate number, date of birth, street address, certificate limitations, or flight-review or recurrent-training dates. If the user offers a certificate number, ask for the person's name.
 - When responses carry `piiRedacted: true` (the public hosted instance does), this is a lookup for one fully named person, not a directory. Lists of instructors or remote pilots by state, rating, or partial name are refused, and so is medical data. Tell the user that rather than retrying with looser filters. Only the operator's setting changes it.
+
+For a population question, use `faa_airmen_count_airmen` directly. It counts each person once at their primary address, including when redaction is on. For example, to count ATPs with a 737 type rating by state, send `{"groupBy":"state","certificateType":"P","certificateLevel":"A","typeRatings":["B-737"]}`. Keep the missing-geography count when reconciling totals. Someone with a blank state can still have an FAA region.
 
 ## Identifiers
 
@@ -25,7 +27,7 @@ These tools report what one monthly FAA releasable snapshot lists for a named pe
 
 ### Translate shorthand before filtering
 
-The filters accept a rating code or type designator the reference doesn't list. The call then matches nothing and returns zero results with no error, so a shorthand term reads like "doesn't hold it". Map first:
+An `invalid_filter` response calls for correcting the credential filter before drawing a conclusion about the person. Use the reference topics for the FAA codes behind common shorthand.
 
 | User says | Send |
 |:--|:--|
@@ -34,7 +36,7 @@ The filters accept a rating code or type designator the reference doesn't list. 
 | MEI | `AME` or `ASME` on an F certificate (see the next gate) |
 | Ground instructor advanced / instrument / basic | `ADV`, `INST`, `BASIC` on a G certificate |
 | ATP | `certificateType` `P` with `certificateLevel` `A`; `certificateType` `ATP` is rejected |
-| A 737 type rating | the exact designator from topic `type_ratings`: `B-737`, not `B737` |
+| A 737 type rating | `B-737`. The server also resolves `B737` when only that designator matches. |
 
 A pilot's instrument rating is the same code on the P certificate (`C/INSTA` reads as instrument airplane at commercial level), so a bare `INSTA` on `faa_airmen_verify_certificate` also matches pilots who are not instructors. Send CFII and MEI codes there with `certificateType` `F`. On `faa_airmen_search_instructors`, use `instructorType` `flight` or `both`; a G certificate carries none of these codes.
 
@@ -45,6 +47,7 @@ All codes in one `ratingCodes` or `typeRatings` list must sit on the same certif
 ### Name matching misses quietly
 
 - Keep the default `words` match and pass the names as the user gives them. The FAA first-name field usually includes the middle name, so `exact` with a plain "First Last" misses nearly everyone. Use `exact` only with a value copied from a result.
+- Apostrophes and periods are ignored in comparisons. One search covers both `O'Brien` and `OBrien`. Hyphens still join words, so `Smith` and `Smith-Jones` are distinct in whole-word searches.
 - `words` matches whole leading words only. A partial word (`JOH`), a nickname (`BOB` for `ROBERT`), a middle name alone (someone who goes by it), or a middle initial against a full middle name returns nothing. Ask the user for the legal first and last name.
 - Several candidates are several people. Narrow with `state` or the credential the user named, or ask the user for a detail that tells them apart. Never pick one and never merge them.
 
@@ -55,7 +58,7 @@ Before saying a person lacks a credential:
 1. Read the zero-result `notice`. On `faa_airmen_verify_certificate` it says how many people the name matched without the credential filters, and on `faa_airmen_search_instructors` how many instructors of the requested type the name and location filters matched without `ratingCodes`. That separates a name miss from a credential miss.
 2. Confirm every code and designator against `faa_airmen_list_reference`.
 3. Run every alternative code (previous gate).
-4. Page to the end: follow `nextOffset` while `hasMore` is true. A page the response size budget cut holds fewer people than `limit`, and its `notice` says so and names the offset to continue from. Only `hasMore: false` marks the last page.
+4. Follow `nextOffset` while `hasMore` is true. If `atPagingCap` is true, narrower filters are needed to reach the remaining records.
 
 Even then, report "not listed in this snapshot", never "does not hold".
 

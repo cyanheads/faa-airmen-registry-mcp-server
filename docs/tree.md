@@ -1,6 +1,6 @@
 # faa-airmen-registry-mcp-server - Directory Structure
 
-Generated on: 2026-10-29 02:39:35
+Generated on: 2026-12-10 14:09:02
 
 ```text
 faa-airmen-registry-mcp-server/
@@ -155,6 +155,7 @@ faa-airmen-registry-mcp-server/
 │   │   └── tools/
 │   │       ├── definitions/
 │   │       │   ├── check-medical-status.tool.ts
+│   │       │   ├── count-airmen.tool.ts
 │   │       │   ├── get-type-ratings.tool.ts
 │   │       │   ├── list-reference.tool.ts
 │   │       │   ├── search-instructors.tool.ts
@@ -167,8 +168,11 @@ faa-airmen-registry-mcp-server/
 │   │       ├── airmen-mirror.ts
 │   │       ├── airmen-registry-service.ts
 │   │       ├── contracts.ts
+│   │       ├── credential-filters.ts
 │   │       ├── importer.ts
 │   │       ├── mirror-error.ts
+│   │       ├── mirror-refresh-schedule.ts
+│   │       ├── mirror-refresh-worker.ts
 │   │       ├── reference.ts
 │   │       ├── source.ts
 │   │       └── types.ts
@@ -180,13 +184,17 @@ faa-airmen-registry-mcp-server/
 │   │   └── airmen-tools.fuzz.test.ts
 │   ├── helpers/
 │   │   ├── airmen-source.ts
-│   │   └── airmen-tools.ts
+│   │   ├── airmen-tools.ts
+│   │   └── hold-airmen-lease.ts
 │   ├── integration/
 │   │   ├── airmen-mirror.test.ts
 │   │   ├── airmen-registry-service.test.ts
 │   │   ├── airmen-source.test.ts
 │   │   ├── airmen-tools-contract.test.ts
-│   │   └── mirror-cli.test.ts
+│   │   ├── count-airmen.test.ts
+│   │   ├── credential-filters.test.ts
+│   │   ├── mirror-cli.test.ts
+│   │   └── mirror-refresh-schedule.test.ts
 │   ├── prompts/
 │   ├── resources/
 │   ├── scripts/
