@@ -1,6 +1,6 @@
 # faa-airmen-registry-mcp-server - Directory Structure
 
-Generated on: 2026-12-10 14:09:02
+Generated on: 2026-12-10 14:28:43
 
 ```text
 faa-airmen-registry-mcp-server/
@@ -27,6 +27,7 @@ faa-airmen-registry-mcp-server/
 │   ├── 0.1.x/
 │   ├── 0.2.x/
 │   ├── 0.3.x/
+│   ├── 0.4.x/
 │   └── template.md
 ├── docs/
 │   ├── design.md
