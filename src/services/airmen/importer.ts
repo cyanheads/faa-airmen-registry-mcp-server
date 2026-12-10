@@ -18,7 +18,9 @@ import { type AcquiredSource, MAX_ARCHIVE } from './source.js';
 import type { SnapshotDatabase, SnapshotMetadata, SourceFamily } from './types.js';
 
 /** Increment when persisted schema or normalization policy changes. */
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
+/** The only older format, whose lookup keys still carry punctuation. */
+export const LEGACY_SCHEMA_VERSION = 1;
 /** Reference vocabulary version stamped into each generation. */
 export const REFERENCE_VERSION = 1;
 const FILES = [
@@ -89,9 +91,18 @@ export async function reserve(directory: string): Promise<void> {
     throw new MirrorError('disk', 'Mirror import requires at least 1 GiB free storage reserve.');
 }
 
-/** Case-insensitive comparison key preserves punctuation and accents. */
+/** Case and whitespace normalization for stable ordering and filters other than person names. */
 export function normalizeName(value: string): string {
   return value.trim().replace(/\s+/gu, ' ').toUpperCase();
+}
+
+/** Period and apostrophe spellings ignored by name lookups. */
+export const NAME_PUNCTUATION = ".'‘’ʼ";
+const namePunctuation = new RegExp(`[${NAME_PUNCTUATION}]`, 'gu');
+
+/** Lookup key for a person name, leaving hyphens, accents, and whole-word spaces intact. */
+export function foldName(value: string): string {
+  return normalizeName(value.replace(namePunctuation, ''));
 }
 
 const DDL = [
@@ -99,7 +110,7 @@ const DDL = [
   /**
    * Created before the last-name and state indexes: without sqlite_stat1, SQLite gives an
    * equal-cost tie to the most recently created index, so those keep two-name and state-bounded
-   * searches. Generations imported without it remain readable at the same SCHEMA_VERSION.
+   * searches.
    */
   'CREATE INDEX identity_first_names ON identity_variants(first_name_normalized,unique_id)',
   'CREATE INDEX identity_names ON identity_variants(last_name_normalized,first_name_normalized,unique_id)',
@@ -123,7 +134,7 @@ function count(db: SnapshotDatabase, table: string): number {
   return db.prepare<{ n: number }>(`SELECT count(*) n FROM ${table}`).get()?.n ?? 0;
 }
 
-/** Verify correspondence without FTS special INSERT commands (which write). */
+/** Check the generation's SQLite integrity, counts, and required person-certificate relationship. */
 export function inspectDatabase(db: SnapshotDatabase): {
   issues: string[];
   counts: SnapshotMetadata['counts'];
@@ -139,13 +150,6 @@ export function inspectDatabase(db: SnapshotDatabase): {
     ratings: count(db, 'ratings'),
     medicalRecords: count(db, 'medical_records'),
   };
-  const fts = count(db, 'airmen_fts_docsize');
-  if (
-    fts !== counts.airmen ||
-    db.prepare('SELECT rowid FROM airmen EXCEPT SELECT id FROM airmen_fts_docsize LIMIT 1').get() ||
-    db.prepare('SELECT id FROM airmen_fts_docsize EXCEPT SELECT rowid FROM airmen LIMIT 1').get()
-  )
-    issues.push('fts_correspondence');
   if (
     db
       .prepare(
@@ -192,15 +196,9 @@ export async function importArchive(
       zip_code: 'TEXT',
       source_families: 'TEXT NOT NULL',
     },
-    fts: ['first_name', 'last_name'],
-    ftsTokenizer: 'unicode61 remove_diacritics 0',
-    indexes: [
-      { columns: ['last_name_normalized', 'first_name_normalized', 'unique_id'] },
-      { columns: ['state', 'last_name_normalized', 'first_name_normalized', 'unique_id'] },
-    ],
     migrations: [
       {
-        version: 1,
+        version: SCHEMA_VERSION,
         up(db) {
           for (const sql of DDL) db.exec(sql);
         },
@@ -272,7 +270,7 @@ export async function importArchive(
         throw new MirrorError('validation', 'FAA CSV contains an invalid Unique ID.');
       const first = values[1] ?? '';
       const last = values[2] ?? '';
-      const nameColumns = [first, last, normalizeName(first), normalizeName(last)];
+      const variantNames = [first, last, foldName(first), foldName(last)];
       const person = getPerson.get(id);
       if (name.endsWith('_BASIC.csv')) {
         // Street columns never enter a domain tuple or SQL binding.
@@ -285,7 +283,10 @@ export async function importArchive(
         ];
         insertPerson.run(
           id,
-          ...nameColumns,
+          first,
+          last,
+          normalizeName(first),
+          normalizeName(last),
           ...location,
           families(person?.source_families, family),
         );
@@ -293,7 +294,7 @@ export async function importArchive(
           id,
           family,
           'basic',
-          ...nameColumns,
+          ...variantNames,
           ...location,
           JSON.stringify([first, last, ...location]),
         );
@@ -350,7 +351,7 @@ export async function importArchive(
           id,
           family,
           'certificate',
-          ...nameColumns,
+          ...variantNames,
           null,
           null,
           null,
@@ -478,8 +479,19 @@ export async function importArchive(
     const pageIds = db.prepare<{ unique_id: string }>(
       'SELECT unique_id FROM airmen WHERE unique_id>? ORDER BY unique_id LIMIT 1000',
     );
-    const choosePrimary = db.prepare(
-      "UPDATE airmen SET (first_name,last_name,first_name_normalized,last_name_normalized,state,country,region,city,zip_code)=(SELECT first_name,last_name,first_name_normalized,last_name_normalized,state,country,region,city,zip_code FROM identity_variants v WHERE v.unique_id=airmen.unique_id AND origin='basic' ORDER BY CASE family WHEN 'pilot' THEN 0 ELSE 1 END,tuple LIMIT 1) WHERE unique_id=?",
+    const choosePrimary = db.prepare<{
+      first_name: string;
+      last_name: string;
+      state: string | null;
+      country: string | null;
+      region: string | null;
+      city: string | null;
+      zip_code: string | null;
+    }>(
+      "SELECT first_name,last_name,state,country,region,city,zip_code FROM identity_variants WHERE unique_id=? AND origin='basic' ORDER BY CASE family WHEN 'pilot' THEN 0 ELSE 1 END,tuple LIMIT 1",
+    );
+    const updatePrimary = db.prepare(
+      'UPDATE airmen SET first_name=?,last_name=?,first_name_normalized=?,last_name_normalized=?,state=?,country=?,region=?,city=?,zip_code=? WHERE unique_id=?',
     );
     let after = '';
     for (;;) {
@@ -488,12 +500,28 @@ export async function importArchive(
       if (ids.length === 0) break;
       await reserve(config.mirrorDir);
       db.transaction(() => {
-        for (const { unique_id } of ids) choosePrimary.run(unique_id);
+        for (const { unique_id } of ids) {
+          const primary = choosePrimary.get(unique_id);
+          if (!primary)
+            throw new MirrorError('integrity', 'FAA person is missing a BASIC identity.');
+          const { first_name, last_name, state, country, region, city, zip_code } = primary;
+          updatePrimary.run(
+            first_name,
+            last_name,
+            normalizeName(first_name),
+            normalizeName(last_name),
+            state,
+            country,
+            region,
+            city,
+            zip_code,
+            unique_id,
+          );
+        }
       });
       after = ids.at(-1)?.unique_id ?? after;
       await setImmediate(undefined, { signal });
     }
-    db.exec("INSERT INTO airmen_fts(airmen_fts) VALUES('integrity-check')");
     const inspection = inspectDatabase(db);
     if (inspection.issues.length || inspection.counts.airmen === 0)
       throw new MirrorError(

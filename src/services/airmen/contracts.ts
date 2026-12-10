@@ -80,13 +80,25 @@ export interface Paging {
   limit?: number;
   offset?: number;
 }
-/** General certificate lookup arguments; every credential filter must hold on one certificate. */
-export interface VerifyInput extends IdentityInput, Paging {
+/** Every requested credential must occur on one certificate. */
+export interface CredentialInput {
   certificateLevel?: string;
   certificateType?: string;
   ratingCodes?: string[];
   typeRatings?: string[];
 }
+/** General certificate lookup arguments. */
+export interface VerifyInput extends IdentityInput, Paging, CredentialInput {}
+/** Group the releasable population by either primary BASIC geography axis. */
+export interface CountInput extends CredentialInput {
+  groupBy: 'state' | 'region';
+  state?: string;
+}
+/** Counts describe distinct Unique IDs, each contributing to exactly one bucket. */
+export type CountData = {
+  groups: { code: string; count: number }[];
+  totalCount: number;
+} & ({ groupBy: 'state'; noState: number } | { groupBy: 'region'; noRegion: number });
 /** Instructor search requires a name, location, or rating constraint. */
 export interface InstructorInput extends NameInput, Paging {
   instructorType?: 'flight' | 'ground' | 'both';

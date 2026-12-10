@@ -1,4 +1,4 @@
-/** Seeded adversarial inputs exercise all six real handlers in both redaction modes, offline. */
+/** Seeded adversarial inputs exercise all real handlers in both redaction modes, offline. */
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';

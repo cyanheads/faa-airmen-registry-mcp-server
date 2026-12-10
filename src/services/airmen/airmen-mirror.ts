@@ -19,8 +19,10 @@ import { join, relative, sep } from 'node:path';
 import type BetterSqlite3 from 'better-sqlite3';
 import type { ServerConfig } from '../../config/server-config.js';
 import {
+  foldName,
   importArchive,
   inspectDatabase,
+  LEGACY_SCHEMA_VERSION,
   REFERENCE_VERSION,
   reserve,
   SCHEMA_VERSION,
@@ -52,9 +54,21 @@ interface ReadonlyConnection extends SnapshotDatabase {
 }
 interface BunDatabase extends SnapshotDatabase {
   close(throwOnError?: boolean): void;
+  exec(sql: string): void;
+  function(
+    name: string,
+    options: { deterministic: boolean },
+    implementation: (value: string) => string,
+  ): void;
+}
+const bunModule: string = 'bun:sqlite';
+interface BunSqlite {
+  Database: new (path: string, options: { readonly: boolean; create: boolean }) => BunDatabase;
 }
 interface Current {
   generation: string;
+  /** Omitted in legacy manifests and when publication replaces an unreadable manifest. */
+  predecessor?: string | null;
   sha256: string;
 }
 interface GenerationEntry {
@@ -65,6 +79,11 @@ interface GenerationEntry {
 /** The only directory name a writer stages or publishes. */
 const GENERATION = /^generation-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const EMPTY_SUMMARY: GenerationSummary = { count: 0, bytes: 0, unmeasured: 0 };
+/** Outcome of online cleanup; entries contain names from the writer's generation namespace only. */
+export interface CleanupResult {
+  failed: string[];
+  scanFailed: boolean;
+}
 
 /** Apparent bytes below a directory, read with lstat so links are counted, never followed. */
 async function treeBytes(path: string): Promise<number> {
@@ -90,16 +109,23 @@ function notInitialized(): MirrorError {
 }
 
 async function openReadonly(path: string): Promise<ReadonlyConnection> {
-  const moduleName: string = 'bun:sqlite';
+  // Darwin's system SQLite can invalidate an open database after unlink. Hold a shared lock
+  // on that platform so online retirement can discover active readers without a writable lease file.
   if ('Bun' in globalThis) {
-    const module: {
-      Database: new (path: string, options: { readonly: boolean; create: boolean }) => BunDatabase;
-    } = await import(moduleName);
-    const db = new module.Database(path, { readonly: true, create: false });
+    const { Database }: BunSqlite = await import(bunModule);
+    const db = new Database(path, { readonly: true, create: false });
+    db.function('faa_fold_name', { deterministic: true }, foldName);
+    if (process.platform === 'darwin') db.exec('BEGIN');
     return { prepare: db.prepare.bind(db), close: () => db.close(true) };
   }
   const { default: Database } = await import('better-sqlite3');
-  const db: BetterSqlite3.Database = new Database(path, { readonly: true, fileMustExist: true });
+  const db: BetterSqlite3.Database = new Database(path, {
+    readonly: true,
+    fileMustExist: true,
+    timeout: 0,
+  });
+  db.function('faa_fold_name', { deterministic: true }, foldName);
+  if (process.platform === 'darwin') db.exec('BEGIN');
   return {
     prepare: <T>(sql: string) => {
       const statement = db.prepare<unknown[], T>(sql);
@@ -110,6 +136,35 @@ async function openReadonly(path: string): Promise<ReadonlyConnection> {
     },
     close: () => db.close(),
   };
+}
+
+/** On Darwin, remove a retired database only while an exclusive SQLite lock proves it idle. */
+async function removeRetired(directory: string): Promise<void> {
+  if (process.platform === 'darwin') {
+    const path = join(directory, 'mirror.sqlite');
+    const file = await lstat(path).catch((error: unknown) => {
+      if (isMissing(error)) return;
+      throw error;
+    });
+    if (file?.isFile()) {
+      const db =
+        'Bun' in globalThis
+          ? new ((await import(bunModule)) as BunSqlite).Database(path, {
+              readonly: false,
+              create: false,
+            })
+          : new (await import('better-sqlite3')).default(path, { fileMustExist: true, timeout: 0 });
+      try {
+        db.exec('BEGIN EXCLUSIVE');
+        await rm(directory, { recursive: true, force: true });
+      } finally {
+        db.close();
+      }
+      return;
+    }
+  }
+  // Other POSIX leases pin their open file. Windows may reject removal until the reader closes.
+  await rm(directory, { recursive: true, force: true });
 }
 
 async function fsync(path: string): Promise<void> {
@@ -151,7 +206,8 @@ function validateMetadata(value: unknown, current: Current): SnapshotMetadata {
     metadata.complete !== true ||
     metadata.generationId !== current.generation ||
     metadata.sha256 !== current.sha256 ||
-    metadata.schemaVersion !== SCHEMA_VERSION ||
+    (metadata.schemaVersion !== SCHEMA_VERSION &&
+      metadata.schemaVersion !== LEGACY_SCHEMA_VERSION) ||
     metadata.referenceVersion !== REFERENCE_VERSION ||
     typeof metadata.includeLocation !== 'boolean' ||
     !/^\d{4}-(0[1-9]|1[0-2])$/.test(metadata.snapshotMonth) ||
@@ -300,19 +356,48 @@ export class AirmenMirror {
       !('generation' in raw) ||
       !('sha256' in raw) ||
       typeof raw.generation !== 'string' ||
-      !/^generation-[a-f0-9-]{36}$/.test(raw.generation) ||
+      !GENERATION.test(raw.generation) ||
       typeof raw.sha256 !== 'string' ||
       !/^[a-f0-9]{64}$/.test(raw.sha256)
     )
       throw new MirrorError('unavailable', 'Published mirror manifest is invalid.');
-    return { generation: raw.generation, sha256: raw.sha256 };
+    const predecessor = 'predecessor' in raw ? raw.predecessor : undefined;
+    if (
+      predecessor !== undefined &&
+      predecessor !== null &&
+      (typeof predecessor !== 'string' ||
+        !GENERATION.test(predecessor) ||
+        predecessor === raw.generation)
+    )
+      throw new MirrorError('unavailable', 'Published mirror predecessor is invalid.');
+    return {
+      generation: raw.generation,
+      sha256: raw.sha256,
+      ...(predecessor !== undefined && { predecessor }),
+    };
   }
 
-  /** Open exactly CURRENT, never creating a database or falling back to an older generation. */
+  /** Open the published database; retry if a publication overtook a failed open. */
   async acquire(): Promise<SnapshotLease> {
+    try {
+      let current = await this.readCurrent();
+      for (;;) {
+        try {
+          return await this.openGeneration(current);
+        } catch (error) {
+          const next = await this.readCurrent().catch(() => undefined);
+          if (!next || next.generation === current.generation) throw error;
+          current = next;
+        }
+      }
+    } catch (error) {
+      throw safeMirrorError(error, 'unavailable');
+    }
+  }
+
+  private async openGeneration(current: Current): Promise<SnapshotLease> {
     let connection: ReadonlyConnection | undefined;
     try {
-      const current = await this.readCurrent();
       const root = await realpath(this.config.mirrorDir);
       const generationPath = join(root, current.generation);
       const path = join(generationPath, 'mirror.sqlite');
@@ -353,7 +438,7 @@ export class AirmenMirror {
       };
     } catch (error) {
       connection?.close();
-      throw safeMirrorError(error, 'unavailable');
+      throw error;
     }
   }
 
@@ -508,6 +593,30 @@ export class AirmenMirror {
       }));
   }
 
+  /** Retire superseded files after durable publication, while no other writer can change CURRENT. */
+  private async cleanup(current: Current, signal: AbortSignal): Promise<CleanupResult> {
+    const result: CleanupResult = { failed: [], scanFailed: false };
+    // A legacy pointer gives no evidence about which other directory was last published.
+    if (current.predecessor === undefined || signal.aborted) return result;
+    let entries: GenerationEntry[];
+    try {
+      entries = await this.generationEntries();
+    } catch {
+      result.scanFailed = true;
+      return result;
+    }
+    for (const { name, real } of entries) {
+      if (signal.aborted) break;
+      if (!real || name === current.generation || name === current.predecessor) continue;
+      try {
+        await removeRetired(join(this.config.mirrorDir, name));
+      } catch {
+        result.failed.push(name);
+      }
+    }
+    return result;
+  }
+
   /** Take WRITER.lock exclusively; the returned function releases it. Never steals a lock. */
   private async takeLock(runId: string, startedAt: string): Promise<() => Promise<void>> {
     const path = join(this.config.mirrorDir, 'WRITER.lock');
@@ -550,18 +659,24 @@ export class AirmenMirror {
   }
 
   /** Init is idempotent once a compatible generation exists. */
-  initialize(signal?: AbortSignal): Promise<MirrorStatus> {
-    return this.write('init', signal);
+  async initialize(signal?: AbortSignal): Promise<MirrorStatus> {
+    return (await this.write('init', signal)).status;
   }
   /** Refresh builds a replacement when source bytes or import policy change. */
-  refresh(signal?: AbortSignal): Promise<MirrorStatus> {
-    return this.write('refresh', signal);
+  async refresh(signal?: AbortSignal): Promise<MirrorStatus> {
+    return (await this.write('refresh', signal)).status;
+  }
+
+  /** Run a scheduled refresh and retry online cleanup on every successful tick. */
+  async scheduledRefresh(signal?: AbortSignal): Promise<CleanupResult | undefined> {
+    return (await this.write('refresh', signal, true)).cleanup;
   }
 
   private async write(
     mode: 'init' | 'refresh',
     externalSignal?: AbortSignal,
-  ): Promise<MirrorStatus> {
+    cleanUp = false,
+  ): Promise<{ status: MirrorStatus; cleanup?: CleanupResult }> {
     const deadline = AbortSignal.timeout(REFRESH_DEADLINE_MS);
     const signal = externalSignal ? AbortSignal.any([externalSignal, deadline]) : deadline;
     let importDeadline: AbortSignal | undefined;
@@ -583,9 +698,19 @@ export class AirmenMirror {
     let published = false;
     try {
       await chmod(this.config.mirrorDir, 0o700);
+      const previous = await this.readCurrent().catch((error: unknown) =>
+        error instanceof MirrorError && error.stage === 'missing' ? null : undefined,
+      );
+      const complete = async (pointer: Current) => {
+        await finishRefresh('complete');
+        return {
+          status: await this.status(),
+          ...(cleanUp && { cleanup: await this.cleanup(pointer, signal) }),
+        };
+      };
       const current = await this.status();
       const samePolicy = current.importPolicy?.includeLocation === this.config.includeLocation;
-      if (mode === 'init' && current.ready && samePolicy) return current;
+      if (mode === 'init' && current.ready && samePolicy) return { status: current };
       await atomicJson(this.config.mirrorDir, 'REFRESH.json', {
         status: 'in_progress',
         startedAt,
@@ -595,12 +720,13 @@ export class AirmenMirror {
       const source = await acquireSource(archive, this.fetcher, this.clock, signal);
       if (
         mode === 'refresh' &&
+        previous &&
         current.ready &&
-        current.provenance?.sha256 === source.sha256 &&
+        current.provenance?.schemaVersion === SCHEMA_VERSION &&
+        previous.sha256 === source.sha256 &&
         samePolicy
       ) {
-        await finishRefresh('complete');
-        return this.status();
+        return await complete(previous);
       }
       importDeadline = AbortSignal.timeout(IMPORT_DEADLINE_MS);
       const importSignal = AbortSignal.any([signal, importDeadline]);
@@ -635,14 +761,15 @@ export class AirmenMirror {
        */
       if (this.clock().getTime() - Date.parse(startedAt) > REFRESH_DEADLINE_MS)
         throw overallTimeout(mode);
-      await atomicJson(this.config.mirrorDir, 'CURRENT', {
+      const pointer: Current = {
         generation: generationId,
         sha256: source.sha256,
-      } satisfies Current);
+        ...(previous !== undefined && { predecessor: previous?.generation ?? null }),
+      };
+      await atomicJson(this.config.mirrorDir, 'CURRENT', pointer);
       published = true;
       await syncDirectory(this.config.mirrorDir);
-      await finishRefresh('complete');
-      return this.status();
+      return await complete(pointer);
     } catch (error) {
       const safe = writeFailure(error, mode, {
         published,

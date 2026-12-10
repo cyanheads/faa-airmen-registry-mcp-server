@@ -1,0 +1,107 @@
+/**
+ * @fileoverview Exact geography counts over the local releasable FAA snapshot.
+ * @module mcp-server/tools/definitions/count-airmen.tool
+ */
+import { tool, z } from '@cyanheads/mcp-ts-core';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { getAirmenRegistryService } from '@/services/airmen/airmen-registry-service.js';
+import { formatResult, singleTrailer } from '../render.js';
+import { credentialInput, definedInput, nameInput, singleEnrichment } from '../schemas.js';
+
+/** Count distinct airmen without submitting an identity or receiving personal records. */
+export const countAirmenTool = tool('faa_airmen_count_airmen', {
+  description:
+    'Count distinct airmen in the local releasable FAA snapshot by primary address state or stored FAA region. Use optional state and credential filters to narrow the population. All credential filters must match one certificate. Both redaction modes return exact counts, including a separate count for missing geography on the selected axis. The FAA omits airmen who withheld their addresses from release.',
+  annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+  input: z
+    .object({
+      groupBy: z
+        .enum(['state', 'region'])
+        .describe(
+          'Group by primary USPS state code or the FAA region recorded on the primary address.',
+        ),
+      state: nameInput.state.describe(
+        'Filter by primary USPS state, territory, freely associated state, or military code. Foreign provinces do not match.',
+      ),
+      ...credentialInput,
+    })
+    .strict(),
+  output: z.object({
+    groupBy: z.enum(['state', 'region']).describe('Geography axis of this result.'),
+    groups: z
+      .array(
+        z
+          .object({
+            code: z.string().describe('USPS state code or FAA region code.'),
+            count: z
+              .number()
+              .int()
+              .nonnegative()
+              .describe('Number of distinct airmen in the group.'),
+          })
+          .describe('One geography group with at least one matching airman.'),
+      )
+      .describe('All populated groups sorted by code.'),
+    totalCount: z
+      .number()
+      .int()
+      .nonnegative()
+      .describe('Sum of the groups and the missing-geography count.'),
+    noState: z
+      .number()
+      .int()
+      .nonnegative()
+      .optional()
+      .describe('Airmen with blank or non-USPS primary geography. Present when grouping by state.'),
+    noRegion: z
+      .number()
+      .int()
+      .nonnegative()
+      .optional()
+      .describe('Airmen with a blank primary FAA region. Present when grouping by region.'),
+  }),
+  enrichment: {
+    ...singleEnrichment,
+    piiRedacted: z
+      .boolean()
+      .describe(
+        'Whether operator personal-data redaction is enabled. This tool returns only aggregates in either mode.',
+      ),
+  },
+  enrichmentTrailer: singleTrailer,
+  errors: [
+    {
+      reason: 'invalid_filter',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'Unknown or ambiguous credential, invalid state, or malformed filter.',
+      recovery:
+        'Correct the named filter using the appropriate faa_airmen_list_reference topic for credentials or a two-letter USPS code for state.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'mirror_missing',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'No complete published mirror generation is available.',
+      recovery:
+        'Call faa_airmen_list_reference with topic mirror_status for initialization instructions and ask the operator to initialize the mirror.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'mirror_unavailable',
+      code: JsonRpcErrorCode.DatabaseError,
+      when: 'Published generation is corrupt, missing, incompatible, or unreadable.',
+      recovery:
+        'Call faa_airmen_list_reference with topic mirror_status and ask the operator to verify or rebuild the mirror.',
+      retryable: true,
+      thrownBy: 'service',
+    },
+  ],
+  async handler(input, ctx) {
+    const result = await getAirmenRegistryService().countAirmen(definedInput(input), ctx);
+    ctx.enrich(result.enrichment);
+    return result.data;
+  },
+  format: formatResult,
+});

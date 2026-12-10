@@ -10,6 +10,7 @@ import { configurationError } from '@cyanheads/mcp-ts-core/errors';
 
 const schema = z.object({
   mirrorDir: z.string().optional().describe('Persistent operator-owned mirror directory'),
+  refreshCron: z.string().trim().optional().describe('Optional HTTP snapshot refresh schedule'),
   includeLocation: z
     .stringbool({ truthy: ['true'], falsy: ['false'] })
     .default(false)
@@ -35,6 +36,7 @@ export interface ServerConfig {
   mirrorDir: string;
   /** Serving only: the mirror's import policy follows includeLocation alone. */
   redactPii: boolean;
+  refreshCron?: string | undefined;
   staleAfterDays: number;
 }
 
@@ -64,6 +66,7 @@ function defaultMirrorDir(): string {
 export function getServerConfig(): ServerConfig {
   const config = parseEnvConfig(schema, {
     mirrorDir: 'FAA_AIRMEN_MIRROR_DIR',
+    refreshCron: 'FAA_AIRMEN_REFRESH_CRON',
     includeLocation: 'FAA_AIRMEN_INCLUDE_LOCATION',
     staleAfterDays: 'FAA_AIRMEN_STALE_AFTER_DAYS',
     redactPii: 'FAA_AIRMEN_REDACT_PII',

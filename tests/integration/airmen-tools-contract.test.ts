@@ -51,6 +51,133 @@ describe('FAA tool production contracts', () => {
     expect(result.isError).not.toBe(true);
     expect(renderedResult(result.content)).toEqual(result.structuredContent);
   }
+  describe('shared identity matching', () => {
+    const rows = [
+      ['A1000001', "O'FIXTURE JR.", '01234'],
+      ['A1000002', 'OFIXTURE JR', '01234-1234'],
+      ['A1000003', 'O’FIXTURE JR', '012341234'],
+      ['A1000004', 'OFIXTURE JR', '01234 1234'],
+      ['A1000005', 'OFIXTURE JR', '01234-ABCD'],
+      ['A1000006', 'O-FIXTURE JR', '01234'],
+    ] as const;
+    beforeEach(async () => {
+      const bytes = zipSource(
+        sourceFiles({
+          pilotBasic: rows.flatMap(([id, last, zip]) => [
+            basicRow(id, { 2: last, 7: zip }),
+            basicRow(id, { 2: 'POSTAL TEST', 7: zip, 6: 'OR' }),
+          ]),
+          nonpilotBasic: [basicRow('A1000001', { 2: 'OFIXTURE JR', 7: '01234-9999', 6: 'OR' })],
+          pilotCert: rows.map(([id]) => certificateRow(id, true, { 3: 'F' })),
+          nonpilotCert: rows.map(([id]) => certificateRow(id, false, { 3: 'U', 4: '' })),
+        }),
+      );
+      await initAirmenRegistryService(
+        { mirrorDir: directory, includeLocation: true, staleAfterDays: 45, redactPii: false },
+        { fetch: sourceFetch(bytes), clock: () => new Date('2026-10-20T00:00:00Z') },
+      ).initialize();
+    });
+    it('preserves exact ZIP+4 and keeps all filters on the same BASIC variant', async () => {
+      for (const definition of [tools[0], tools[3], tools[4]] as const) {
+        const mode = definition === tools[3] ? {} : { mode: 'name' as const };
+        for (const zipCode of ['012341234', '01234-1234']) {
+          const result = await runToolContract(definition, {
+            ...mode,
+            lastName: 'POSTAL TEST',
+            zipCode,
+          });
+          parity(result);
+          expect(result.structuredContent).toMatchObject({
+            totalCount: 2,
+            appliedFilters: { zipCode: '01234-1234' },
+          });
+        }
+        const split = await runToolContract(definition, {
+          ...mode,
+          lastName: 'OFIXTURE JR',
+          zipCode: '01234-9999',
+          state: 'WA',
+        });
+        parity(split);
+        expect(split.structuredContent).toMatchObject({ totalCount: 0, matches: [] });
+      }
+    });
+    it('matches five digits against only the three valid stored ZIP forms', async () => {
+      for (const definition of [tools[0], tools[3], tools[4]] as const) {
+        const mode = definition === tools[3] ? {} : { mode: 'name' as const };
+        const result = await runToolContract(definition, {
+          ...mode,
+          lastName: 'POSTAL TEST',
+          zipCode: '01234',
+          state: 'OR',
+        });
+        parity(result);
+        expect(result.structuredContent).toMatchObject({
+          matches: [rows[0], rows[5], rows[1], rows[2]].map(([uniqueId, lastName, zipCode]) => ({
+            airman: { uniqueId, lastName, zipCode },
+          })),
+          totalCount: 4,
+          appliedFilters: { zipCode: '01234' },
+        });
+      }
+    });
+    it('folds periods and apostrophes and keeps source names and original ordering', async () => {
+      for (const definition of [tools[0], tools[3], tools[4]] as const) {
+        const mode = definition === tools[3] ? {} : { mode: 'name' as const };
+        for (const [nameMatch, lastName] of [
+          ['words', 'Oʼfixture'],
+          ['exact', 'O‘fixture jr.'],
+          ['prefix', 'O’fix'],
+        ] as const) {
+          const result = await runToolContract(definition, {
+            ...mode,
+            nameMatch,
+            lastName,
+            limit: 2,
+          });
+          parity(result);
+          expect(result.structuredContent).toMatchObject({
+            totalCount: 5,
+            returnedCount: 2,
+            nextOffset: 2,
+            matches: [
+              { airman: { uniqueId: 'A1000001', lastName: "O'FIXTURE JR." } },
+              { airman: { uniqueId: 'A1000002' } },
+            ],
+          });
+          for (const [offset, returnedCount, nextOffset] of [
+            [2, 2, 4],
+            [4, 1, null],
+            [5, 0, null],
+          ] as const) {
+            const page = await runToolContract(definition, {
+              ...mode,
+              nameMatch,
+              lastName,
+              limit: 2,
+              offset,
+            });
+            parity(page);
+            expect(page.structuredContent).toMatchObject({
+              totalCount: 5,
+              returnedCount,
+              nextOffset,
+            });
+          }
+        }
+        const invalid = await runToolContract(definition, { ...mode, lastName: ". ’ʼ'" });
+        expect(invalid.structuredContent).toMatchObject({
+          error: {
+            data: {
+              reason: 'invalid_identity',
+              recovery: { hint: expect.stringContaining('FAA LAST NAME') },
+            },
+          },
+        });
+        expect(JSON.stringify(invalid.content)).toContain('FAA LAST NAME');
+      }
+    });
+  });
   /** Documented codes and well-formed dates only, so no record carries a source-quality issue. */
   function clean() {
     const medical = { 10: '3', 11: '102026', 12: '102028' };
@@ -98,9 +225,6 @@ describe('FAA tool production contracts', () => {
   const limits =
     'Snapshot presence and absence do not determine current certification, operating privileges, training currency, medical fitness, or eligibility; address-withheld airmen are omitted.';
   const locationOff = 'City and ZIP access is disabled by the operator.';
-  /** The sentence a limit-50 page the size budget cut carries while another page is reachable. */
-  const budgetCut = (nextOffset: number) =>
-    `The response size budget ended this page before limit 50; more results remain, so repeat the call with offset ${nextOffset}.`;
   const quality =
     'A returned record contains an undocumented code or a malformed source date or rating; raw values are retained.';
   /** Clean people beside people whose own records carry source-quality issues; snapshot counters are nonzero. */
@@ -138,7 +262,7 @@ describe('FAA tool production contracts', () => {
     );
   }
 
-  it('registers exactly the six domain definitions in the production entry point', async () => {
+  it('registers the domain definitions in the production entry point', async () => {
     const entry = await readFile(new URL('../../src/index.ts', import.meta.url), 'utf8');
     for (const definition of tools)
       expect(entry).toContain(
@@ -152,7 +276,9 @@ describe('FAA tool production contracts', () => {
                 ? 'searchInstructorsTool'
                 : definition.name === 'faa_airmen_verify_remote_pilot'
                   ? 'verifyRemotePilotTool'
-                  : 'listReferenceTool',
+                  : definition.name === 'faa_airmen_list_reference'
+                    ? 'listReferenceTool'
+                    : 'countAirmenTool',
       );
     expect(entry).not.toContain('echoTool');
   });
@@ -307,7 +433,7 @@ describe('FAA tool production contracts', () => {
       }
     }
   }
-  it('serves the real registered six-tool catalog and complete calls over stdio JSON-RPC', async () => {
+  it('serves the registered catalog and complete calls over stdio JSON-RPC', async () => {
     await init().initialize();
     await stdio('false', async (request) => {
       const catalog = await request('tools/list', {});
@@ -364,12 +490,14 @@ describe('FAA tool production contracts', () => {
         faa_airmen_get_type_ratings: { uniqueId: requiredId },
         faa_airmen_check_medical_status: { uniqueId: requiredId },
         faa_airmen_list_reference: {},
+        faa_airmen_count_airmen: {},
       });
       // The service checks state against the USPS codes after uppercasing; the schema stays a bare string.
       for (const name of [
         'faa_airmen_verify_certificate',
         'faa_airmen_verify_remote_pilot',
         'faa_airmen_search_instructors',
+        'faa_airmen_count_airmen',
       ])
         expect(Object.keys(properties[name]?.state ?? {}).sort()).toEqual(['description', 'type']);
       for (const name of [
@@ -690,19 +818,19 @@ describe('FAA tool production contracts', () => {
     ] as const)
       parity(await runToolContract(tools[5], { topic }));
   });
-  it('keeps a maximum reference page within the complete wire response budget', async () => {
+  it('returns the requested 50 complete reference entries on both surfaces', async () => {
     init();
     const result = await runToolContract(tools[5], { topic: 'ratings', limit: 50 });
     parity(result);
-    expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(24 * 1024);
-    const structured = renderedResult(result.content);
-    expect(structured.hasMore).toBe(true);
-    expect(structured.nextOffset).toBe(structured.returnedCount);
-    expect(structured.returnedCount).toBeGreaterThanOrEqual(25);
-    // The cut sentence rides inside the measured response, on both surfaces.
-    expect(noticeOf(result)).toBe(budgetCut(structured.returnedCount as number));
+    expect(renderedResult(result.content)).toMatchObject({
+      totalCount: 55,
+      returnedCount: 50,
+      hasMore: true,
+      nextOffset: 50,
+      notice: '',
+    });
   });
-  it('says the size budget cut a page on all four list tools, on both surfaces, within the budget', async () => {
+  it('returns complete credential-heavy people on all paged tools with wire parity', async () => {
     const ids = ['A9999991', 'A9999992', 'A9999993', 'A9999994', 'A9999995', 'A9999996'];
     // Long designators on an instructor certificate and long ratings on a remote pilot certificate.
     const designators = Object.fromEntries(
@@ -733,21 +861,14 @@ describe('FAA tool production contracts', () => {
       [tools[5], { topic: 'ratings', limit: 50 }],
     ] as const) {
       const result = await runToolContract(definition, input);
-      const structured = result.structuredContent as {
-        returnedCount: number;
-        hasMore: boolean;
-        nextOffset: number;
-      };
-      expect({ tool: definition.name, cut: structured.returnedCount < 50 }).toEqual({
-        tool: definition.name,
-        cut: true,
+      parity(result);
+      const isReference = definition.name === 'faa_airmen_list_reference';
+      expect(result.structuredContent).toMatchObject({
+        totalCount: isReference ? 55 : 6,
+        returnedCount: isReference ? 50 : 6,
+        hasMore: isReference,
+        nextOffset: isReference ? 50 : null,
       });
-      expect(structured.hasMore).toBe(true);
-      expect(structured.nextOffset).toBe(structured.returnedCount);
-      const notice = noticeOf(result);
-      expect(notice.endsWith(budgetCut(structured.returnedCount))).toBe(true);
-      expect(notice).not.toContain('exceeds the response byte budget');
-      expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(24 * 1024);
     }
   });
   it('puts every reachable declared failure reason and recovery on the contract path', async () => {
@@ -1091,9 +1212,7 @@ describe('FAA tool production contracts', () => {
       appliedFilters: { limit: 50 },
     });
     const reference = await runToolContract(tools[5], { topic: 'ratings', limit: 1000 });
-    // The size budget also cuts the 55 ratings short of the clamped 50.
-    const { returnedCount } = reference.structuredContent as { returnedCount: number };
-    expect(noticeOf(reference)).toBe(`${clamped} ${budgetCut(returnedCount)}`);
+    expect(noticeOf(reference)).toBe(clamped);
     expect(reference.structuredContent).toMatchObject({
       appliedFilters: { topic: 'ratings', limit: 50, offset: 0 },
     });
@@ -1174,7 +1293,7 @@ describe('FAA tool production contracts', () => {
       nextOffset: null,
       appliedFilters: { limit: 50, typeRatings: ['SYNTH-1'] },
     });
-    const eleven = Array.from({ length: 11 }, (_, index) => `SYNTH-${index}`);
+    const eleven = [...'ABCDEFGHIJK'].map((level) => `${level}/SYNTH-1`);
     expect(
       (await runToolContract(tools[0], { mode: 'name', lastName: 'FIXTURE', typeRatings: eleven }))
         .structuredContent,
@@ -1504,7 +1623,7 @@ describe('FAA tool production contracts', () => {
     const inst: string[] = ['INST'];
     const synth: string[] = ['SYNTH-1'];
     const groundCodes: string[] = ['INST', 'ADV'];
-    const mei: string[] = ['MEI'];
+    const mei: string[] = ['ASME'];
     const cfiiMei =
       'CFII is INSTA, INSTH, INSTI, or INSTP on a flight instructor (F) certificate, and MEI is AME or ASME on F; send one call per alternative';
     const alternatives = `${cfiiMei}.`;
@@ -1517,17 +1636,17 @@ describe('FAA tool production contracts', () => {
     const cases = [
       [
         tools[0],
-        { mode: 'id', uniqueId: 'A9999999', ratingCodes: ['ZZZ', ' zzz'] },
+        { mode: 'id', uniqueId: 'A9999999', ratingCodes: ['BASIC', ' basic'] },
         "This Unique ID holds no certificate matching the requested rating codes; retry faa_airmen_verify_certificate in ID mode without ratingCodes to read the person's other certificates. Check the rating codes with faa_airmen_list_reference topic ratings.",
       ],
       [
         tools[0],
-        { mode: 'id', uniqueId: 'A9999999', ratingCodes: ['ZZZ', 'YYY'] },
+        { mode: 'id', uniqueId: 'A9999999', ratingCodes: ['BASIC', 'ADV'] },
         `This Unique ID holds no certificate matching the requested rating codes; retry faa_airmen_verify_certificate in ID mode without ratingCodes to read the person's other certificates. Check the rating codes with faa_airmen_list_reference topic ratings; ${sameCertificate}`,
       ],
       [
         tools[0],
-        { mode: 'id', uniqueId: 'A9999999', ratingCodes: ['ZZZ'], typeRatings: ['ZZ-9'] },
+        { mode: 'id', uniqueId: 'A9999999', ratingCodes: ['BASIC'], typeRatings: ['A/SYNTH-1'] },
         `${several} ratingCodes or typeRatings to read the person's other certificates. Check the rating codes with faa_airmen_list_reference topic ratings and the type ratings with faa_airmen_list_reference topic type_ratings; ${sameCertificate}`,
       ],
       [
@@ -1537,8 +1656,8 @@ describe('FAA tool production contracts', () => {
           uniqueId: 'A9999999',
           certificateType: 'P',
           certificateLevel: 'A',
-          ratingCodes: ['ZZZ', 'YYY'],
-          typeRatings: ['ZZ-9', 'ZZ-8'],
+          ratingCodes: ['BASIC', 'ADV'],
+          typeRatings: ['A/SYNTH-1', 'C/SYNTH-1'],
         },
         `${several} certificateType, certificateLevel, ratingCodes or typeRatings to read the person's other certificates. Check the certificate level with faa_airmen_list_reference topic certificate_levels. Check the rating codes with faa_airmen_list_reference topic ratings and the type ratings with faa_airmen_list_reference topic type_ratings; ${sameCertificate}`,
       ],
@@ -1666,6 +1785,7 @@ describe('FAA tool production contracts', () => {
       [tools[4], { mode: 'id', uniqueId: 'A9999999' }],
       [tools[5], { topic: 'type_ratings' }],
       [tools[5], { topic: 'mirror_status' }],
+      [tools[6], { groupBy: 'region' }],
     ] as const) {
       const result = await runToolContract(definition, input);
       parity(result);
@@ -1790,7 +1910,9 @@ describe('FAA tool production contracts', () => {
       ].filter(
         ({ definition }) => !(redactPii && definition.name === 'faa_airmen_check_medical_status'),
       );
-      expect(new Set(cases.map(({ definition }) => definition.name)).size).toBe(redactPii ? 5 : 6);
+      expect(new Set(cases.map(({ definition }) => definition.name)).size).toBe(
+        redactPii ? tools.length - 1 : tools.length,
+      );
       for (const { definition, input } of cases) {
         const result = await runToolContract(definition, input);
         parity(result);

@@ -1,12 +1,13 @@
 /** Canonical tool fixtures and lossless content decoding for contract tests. */
 import { checkMedicalStatusTool } from '../../src/mcp-server/tools/definitions/check-medical-status.tool.js';
+import { countAirmenTool } from '../../src/mcp-server/tools/definitions/count-airmen.tool.js';
 import { getTypeRatingsTool } from '../../src/mcp-server/tools/definitions/get-type-ratings.tool.js';
 import { listReferenceTool } from '../../src/mcp-server/tools/definitions/list-reference.tool.js';
 import { searchInstructorsTool } from '../../src/mcp-server/tools/definitions/search-instructors.tool.js';
 import { verifyCertificateTool } from '../../src/mcp-server/tools/definitions/verify-certificate.tool.js';
 import { verifyRemotePilotTool } from '../../src/mcp-server/tools/definitions/verify-remote-pilot.tool.js';
 
-/** All six definitions consumed by the production entry point. */
+/** All definitions consumed by the production entry point. */
 export const tools = [
   verifyCertificateTool,
   getTypeRatingsTool,
@@ -14,6 +15,7 @@ export const tools = [
   searchInstructorsTool,
   verifyRemotePilotTool,
   listReferenceTool,
+  countAirmenTool,
 ] as const;
 /** Schema-valid representative inputs with populated result paths. */
 export const inputs = [
@@ -23,6 +25,7 @@ export const inputs = [
   { state: 'WA' },
   { mode: 'id', uniqueId: 'A9999999' },
   { topic: 'certificate_types', limit: 50 },
+  { groupBy: 'state' },
 ] as const;
 
 /** Decode JSON fences, honoring variable fence lengths around source backticks. */

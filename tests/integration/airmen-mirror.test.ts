@@ -17,6 +17,7 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AirmenMirror,
@@ -418,6 +419,97 @@ describe('synthetic FAA mirror', () => {
       city: null,
       zip_code: null,
     });
+  });
+
+  it('reads and verifies legacy name keys, then refreshes the same archive into an indexed generation without FTS', async () => {
+    const bytes = zipSource(
+      sourceFiles({
+        pilotBasic: [basicRow(undefined, { 1: 'ÉVA . QUINN', 2: "O'FIXTURE JR." })],
+        nonpilotBasic: [basicRow(undefined, { 1: '. ÉVA', 2: "’'. .LEADING JR." })],
+      }),
+    );
+    const service = new AirmenRegistryService(
+      { mirrorDir: directory, includeLocation: false, staleAfterDays: 45, redactPii: false },
+      { fetch: sourceFetch(bytes), clock: () => new Date('2026-10-20T00:00:00Z') },
+    );
+    const original = await service.initialize();
+    const oldGeneration = await published(directory);
+    // Recreate the layout an old importer leaves. Legacy keys preserve apostrophes and periods.
+    const legacy = new Database(join(directory, oldGeneration, 'mirror.sqlite'));
+    try {
+      legacy.exec(`
+        UPDATE snapshot_metadata SET metadata=json_set(metadata,'$.schemaVersion',1);
+        UPDATE schema_version SET version=1;
+        UPDATE identity_variants SET first_name_normalized=first_name,last_name_normalized=last_name;
+        CREATE INDEX airmen_name ON airmen(last_name_normalized,first_name_normalized,unique_id);
+        CREATE INDEX airmen_state_name ON airmen(state,last_name_normalized,first_name_normalized,unique_id);
+        CREATE VIRTUAL TABLE airmen_fts USING fts5(first_name,last_name,content='airmen');
+        INSERT INTO airmen_fts(airmen_fts) VALUES ('rebuild');
+      `);
+    } finally {
+      legacy.close();
+    }
+    const search = (nameMatch: 'words' | 'exact' | 'prefix', firstName: string, lastName: string) =>
+      service.verifyCertificates({ mode: 'name', nameMatch, firstName, lastName, state: 'WA' });
+    const checkSearch = async () => {
+      for (const result of [
+        await search('words', 'ÉVA', 'OFIXTURE'),
+        await search('exact', 'ÉVA QUINN', 'O’FIXTURE JR'),
+        await search('prefix', 'É', 'O‘FIX'),
+      ]) {
+        expect(result.enrichment.totalCount).toBe(1);
+        expect(result.data.matches[0]?.airman).toMatchObject({
+          uniqueId: 'A9999999',
+          firstName: 'ÉVA . QUINN',
+          lastName: "O'FIXTURE JR.",
+        });
+      }
+      expect((await search('exact', 'EVA QUINN', 'OFIXTURE JR')).data.matches).toEqual([]);
+      const leading = await service.verifyCertificates({
+        mode: 'name',
+        nameMatch: 'exact',
+        firstName: 'ÉVA',
+        lastName: 'LEADING JR',
+      });
+      expect(leading.data.matches).toMatchObject([
+        {
+          airman: {
+            identityVariants: expect.arrayContaining([
+              expect.objectContaining({ firstName: '. ÉVA', lastName: "’'. .LEADING JR." }),
+            ]),
+          },
+        },
+      ]);
+    };
+    expect(await service.mirror.status()).toMatchObject({
+      ready: true,
+      provenance: { schemaVersion: 1 },
+    });
+    expect(await service.mirror.verifyMirror()).toMatchObject({ ok: true });
+    await checkSearch();
+    const refreshed = await service.mirror.refresh();
+    expect(refreshed.provenance).toMatchObject({
+      schemaVersion: 2,
+      sha256: original.provenance?.sha256,
+    });
+    expect(await published(directory)).not.toBe(oldGeneration);
+    expect(await service.mirror.verifyMirror()).toMatchObject({ ok: true });
+    await checkSearch();
+    using lease = await service.mirror.acquire();
+    expect(
+      lease.db
+        .prepare(
+          "SELECT name FROM sqlite_schema WHERE (tbl_name='airmen' AND type='index') OR name GLOB 'airmen_fts*' ORDER BY name",
+        )
+        .all(),
+    ).toEqual([{ name: 'sqlite_autoindex_airmen_1' }]);
+    expect(
+      lease.db
+        .prepare(
+          "SELECT first_name_normalized,last_name_normalized FROM identity_variants WHERE origin='basic' AND family='pilot'",
+        )
+        .get(),
+    ).toEqual({ first_name_normalized: 'ÉVA QUINN', last_name_normalized: 'OFIXTURE JR' });
   });
 
   it('imports and keeps city and ZIP under personal-data redaction, which only serving withholds', async () => {
@@ -965,6 +1057,47 @@ describe('superseded generation pruning', () => {
     expect(await generations(directory)).toHaveLength(3);
   }
   const uuidName = () => `generation-${randomUUID()}`;
+
+  it('keeps a held lease readable during online cleanup and retries deferred deletion unchanged', async () => {
+    await mirror().initialize();
+    using held = await mirror().acquire();
+    const oldest = held.metadata.generationId;
+    await mirror(snapshot('C9999998')).refresh();
+    const predecessor = await published(directory);
+    const latest = snapshot('A9999997');
+    const result = await mirror(latest).scheduledRefresh();
+    const current = await published(directory);
+    expect(current).not.toBe(predecessor);
+    expect(held.db.prepare('SELECT unique_id FROM airmen').all()).toEqual([
+      { unique_id: 'A9999999' },
+    ]);
+    expect(await generations(directory)).toContain(predecessor);
+    if (process.platform === 'darwin') {
+      expect(result?.failed).toEqual([oldest]);
+      expect(await generations(directory)).toContain(oldest);
+    }
+    held.release();
+    expect(await mirror(latest).scheduledRefresh()).toEqual({ failed: [], scanFailed: false });
+    expect(await generations(directory)).toEqual([current, predecessor].sort());
+  });
+
+  it('preserves legacy manifest candidates until a successful publication records the predecessor', async () => {
+    await mirror().initialize();
+    const currentPath = join(directory, 'CURRENT');
+    const manifest = JSON.parse(await readFile(currentPath, 'utf8'));
+    await writeFile(
+      currentPath,
+      JSON.stringify({ generation: manifest.generation, sha256: manifest.sha256 }),
+    );
+    const staging = uuidName();
+    await mkdir(join(directory, staging));
+    await mirror().scheduledRefresh();
+    expect(await generations(directory)).toEqual([manifest.generation, staging].sort());
+    await mirror(snapshot('C9999998')).scheduledRefresh();
+    const next = JSON.parse(await readFile(currentPath, 'utf8'));
+    expect(next.predecessor).toBe(manifest.generation);
+    expect(await generations(directory)).toEqual([manifest.generation, next.generation].sort());
+  });
   /** Network fake serving `bytes`; on the archive request, `during` runs while staging exists. */
   function duringArchive(
     bytes: Uint8Array,

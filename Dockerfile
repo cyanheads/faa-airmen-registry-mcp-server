@@ -150,6 +150,7 @@ COPY --from=build /usr/src/app/skills ./skills
 RUN mkdir -p /var/log/faa-airmen-registry-mcp-server && chown -R bun:bun /var/log/faa-airmen-registry-mcp-server
 
 # Persist the local FAA snapshot across container replacements.
+# Set FAA_AIRMEN_REFRESH_CRON at container startup to refresh this volume on a schedule.
 RUN mkdir -p /data/airmen && chown bun:bun /data/airmen && chmod 700 /data/airmen
 ENV FAA_AIRMEN_MIRROR_DIR="/data/airmen"
 VOLUME ["/data/airmen"]

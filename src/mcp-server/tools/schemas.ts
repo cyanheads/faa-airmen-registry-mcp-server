@@ -4,7 +4,7 @@
  */
 import { z } from '@cyanheads/mcp-ts-core';
 import { NAME_MATCHES, REFERENCE_TOPICS } from '@/services/airmen/contracts.js';
-import { UNIQUE_ID_SOURCE } from '@/services/airmen/reference.js';
+import { INSTRUCTOR_RATING_MAP, UNIQUE_ID_SOURCE } from '@/services/airmen/reference.js';
 
 type Defined<T> = { [K in keyof T]: Exclude<T[K], undefined> };
 
@@ -199,14 +199,14 @@ export const listEnrichment = {
   notice: z
     .string()
     .describe(
-      'Snapshot limitations, absence guidance, source-quality notices for the returned records, paging notices (a clamped limit, the offset cap, or a page the response size budget ended before limit), and operational notices; may be empty.',
+      'Snapshot limitations, absence guidance, source-quality notices for the returned records, paging notices for a clamped limit or the offset cap, and operational notices; may be empty.',
     ),
   totalCount: z.number().int().describe('Total matches after filtering, before paging.'),
   returnedCount: z
     .number()
     .int()
     .describe(
-      'Complete people or reference entries returned on this page. Fewer than limit means the results ended or the response size budget ended the page; while hasMore is true, the notice names the offset to continue from.',
+      'Complete people or reference entries returned on this page. Fewer than the effective limit means the results ended.',
     ),
   hasMore: z.boolean().describe('Whether another page is reachable within the offset cap.'),
   nextOffset: z
@@ -224,13 +224,13 @@ export const nameInput = {
     .string()
     .optional()
     .describe(
-      'LAST NAME, which may include a suffix; the default words match finds SMITH JR from SMITH. 1–60 visible characters after normalization. Blank means unset.',
+      'LAST NAME, which may include a suffix; the default words match finds SMITH JR from SMITH. Use 1–60 visible characters, including a character other than periods or apostrophes. Blank means unset.',
     ),
   firstName: z
     .string()
     .optional()
     .describe(
-      'FIRST NAME, which usually includes middle names; the default words match finds JOHN ROBERT from JOHN. 1–60 visible characters after normalization. Blank means unset.',
+      'FIRST NAME, which usually includes middle names; the default words match finds JOHN ROBERT from JOHN. Use 1–60 visible characters, including a character other than periods or apostrophes. Blank means unset.',
     ),
   state: z
     .string()
@@ -252,13 +252,13 @@ export const nameInput = {
     )
     .optional()
     .describe(
-      'Five-digit ZIP or ZIP+4, preserving leading zeros; requires operator-enabled location access and is rejected while personal-data redaction is on. Blank means unset.',
+      'Five digits match that ZIP with or without an extension. ZIP+4 with or without a hyphen matches the exact extension. Preserve leading zeros. Requires operator-enabled location access and personal-data redaction off. Blank means unset.',
     ),
   nameMatch: z
     .enum(NAME_MATCHES)
     .optional()
     .describe(
-      'How each supplied name field matches; default words for name searches. words: the field equals the term or continues with a space after it; only a space separates words, so a hyphenated or apostrophe name is one word. exact: the whole field. prefix: the field begins with the term, also mid-word; rejected while personal-data redaction is on.',
+      'Periods and apostrophes are ignored in every mode. words (default) matches the term as the whole field or at the start followed by a space. Hyphens and accents are preserved. exact matches the whole field. prefix matches from the beginning, including mid-word, and requires personal-data redaction off.',
     ),
 };
 const uniqueIdDescription = `Opaque FAA Unique ID from ${UNIQUE_ID_SOURCE}, A or C plus seven digits, for example A9999999; not a certificate number.`;
@@ -283,8 +283,45 @@ export const identityInput = {
 export const ratingCode = z
   .string()
   .describe(
-    'FAA rating code from faa_airmen_list_reference topic ratings, such as INSTA, matching any source level; level/code such as F/INSTA matches that level only. The code is 1–30 letters, digits, spaces, or hyphens and the level one letter; trimmed and uppercased.',
+    'FAA rating code from faa_airmen_list_reference topic ratings or observed in the snapshot, such as INSTA, matching any source level; level/code such as F/INSTA matches that level only. The code is 1–30 letters, digits, spaces, or hyphens and the level one letter; trimmed and uppercased.',
   );
+/** Shared inputs for filters that must hold on one certificate. */
+export const credentialInput = {
+  certificateType: z
+    .string()
+    .optional()
+    .describe(
+      'One FAA certificate type letter documented or observed in the snapshot, its description from faa_airmen_list_reference topic certificate_types (case-insensitive with underscore or space), or CFI.',
+    ),
+  certificateLevel: z
+    .string()
+    .optional()
+    .describe(
+      "Requires certificateType. Choose one level letter listed for that type in faa_airmen_list_reference topic certificate_levels or observed on that type in the snapshot, such as A (airline transport pilot) with P. Matches the certificate's own level. Trimmed and uppercased; blank means unset.",
+    ),
+  ratingCodes: z
+    .array(ratingCode)
+    .min(1)
+    .max(11)
+    .optional()
+    .describe(
+      `One to eleven rating codes. Repeats collapse, and every code must occur on the same certificate as every other requested credential. ${INSTRUCTOR_RATING_MAP}`,
+    ),
+  typeRatings: z
+    .array(
+      z
+        .string()
+        .describe(
+          'Aircraft type designator from faa_airmen_list_reference topic type_ratings, such as B-737. Use level/designator such as A/B-737 to match one slot level, which can differ from certificateLevel. The designator is 1–30 letters, digits, spaces, or hyphens and the level one letter. Trimmed and uppercased. An exact designator takes priority, then hyphens and spaces are ignored if that identifies one code.',
+        ),
+    )
+    .min(1)
+    .max(11)
+    .optional()
+    .describe(
+      'One to eleven type-rating designators. Equivalent forms collapse and all designators must occur on the same certificate.',
+    ),
+};
 /** Bounded paging over complete people or reference entries. */
 export const pagingInput = {
   limit: z

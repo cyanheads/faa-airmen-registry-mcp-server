@@ -20,6 +20,7 @@ describe('server configuration', () => {
       'FAA_AIRMEN_INCLUDE_LOCATION',
       'FAA_AIRMEN_STALE_AFTER_DAYS',
       'FAA_AIRMEN_REDACT_PII',
+      'FAA_AIRMEN_REFRESH_CRON',
     ])
       vi.stubEnv(key, undefined);
   });
@@ -44,6 +45,17 @@ describe('server configuration', () => {
     const defaultDirectory = getServerConfig().mirrorDir;
     vi.stubEnv('FAA_AIRMEN_MIRROR_DIR', '');
     expect(getServerConfig().mirrorDir).toBe(defaultDirectory);
+  });
+  it.each(['', '   ', `\${user_config.refresh_cron}`])(
+    'leaves scheduling disabled with an empty or unexpanded cron value %j',
+    (value) => {
+      vi.stubEnv('FAA_AIRMEN_REFRESH_CRON', value);
+      expect(getServerConfig().refreshCron).toBeUndefined();
+    },
+  );
+  it('passes the trimmed cron expression to HTTP setup', () => {
+    vi.stubEnv('FAA_AIRMEN_REFRESH_CRON', ' 0 3 * * * ');
+    expect(getServerConfig().refreshCron).toBe('0 3 * * *');
   });
   it.each(['1', 'yes'])('rejects nonliteral privacy switch %s', (value) => {
     vi.stubEnv('FAA_AIRMEN_INCLUDE_LOCATION', value);

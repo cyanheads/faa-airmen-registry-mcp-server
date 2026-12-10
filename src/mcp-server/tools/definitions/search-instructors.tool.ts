@@ -73,7 +73,7 @@ export const searchInstructorsTool = tool('faa_airmen_search_instructors', {
     {
       reason: 'invalid_filter',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'Invalid code, location, or filter combination after normalization.',
+      when: 'Unknown rating code, invalid location, or malformed filter.',
       recovery:
         'Correct the filter the error names, taking ratingCodes from faa_airmen_list_reference topic ratings, then retry.',
       retryable: false,

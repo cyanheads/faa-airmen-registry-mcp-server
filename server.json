@@ -95,6 +95,12 @@
           "default": "45"
         },
         {
+          "name": "FAA_AIRMEN_REFRESH_CRON",
+          "description": "Optional cron expression for HTTP snapshot refresh, evaluated in the server process time zone.",
+          "format": "string",
+          "isRequired": false
+        },
+        {
           "name": "MCP_TRANSPORT_TYPE",
           "description": "Selects the HTTP transport.",
           "format": "string",

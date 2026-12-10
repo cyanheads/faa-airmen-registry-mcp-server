@@ -42,6 +42,8 @@ const lastTerms = [
   'TEST',
   'O',
   "O'",
+  'O’TESTER',
+  'OTESTER',
   'TESTER-',
   'UNDER_',
   'UNDER',
@@ -59,13 +61,23 @@ const lastTerms = [
 const firstTerms = ['PROBE', 'PROBE QUINN', 'PROB', 'QUINN', '_', '%', 'PCT%', 'BACK\\', 'ÉVA'];
 /** Independent oracle: one complete BASIC variant must satisfy every supplied field. */
 function oracle(mode: NameMode, terms: { last?: string; first?: string; state?: string }) {
-  const hit = (field: string, term?: string) =>
-    term === undefined ||
-    (mode === 'exact'
+  const spelling = (name: string) =>
+    [...name]
+      .filter((character) => !".'‘’ʼ".includes(character))
+      .join('')
+      .split(' ')
+      .filter(Boolean)
+      .join(' ');
+  const hit = (rawField: string, rawTerm?: string) => {
+    if (rawTerm === undefined) return true;
+    const field = spelling(rawField),
+      term = spelling(rawTerm);
+    return mode === 'exact'
       ? field === term
       : mode === 'prefix'
         ? field.startsWith(term)
-        : field === term || field.startsWith(`${term} `));
+        : field === term || field.startsWith(`${term} `);
+  };
   return [
     ...new Set(
       boundaryVariants
@@ -269,7 +281,9 @@ function credentialedSource() {
         // A type rating held at commercial level on an ATP certificate.
         cert('A9999007', 'GOLF', last, true, { 4: 'A', 17: 'C/B-737' }),
       ],
-      nonpilotCert: [cert('A9999004', 'DELTA', last, false, { 3: 'M', 4: '' })],
+      nonpilotCert: [
+        cert('A9999004', 'DELTA', last, false, { 3: 'M', 4: '', 6: 'M/ZZ-9', 7: 'M/ZZ-8' }),
+      ],
     }),
   );
 }
@@ -285,9 +299,6 @@ const stateRule = {
   message: 'state must be a two-letter USPS state, territory, or military code.',
   hint: 'Send state as a two-letter USPS code: a state such as WA, or DC, PR, GU, VI, MP, AS, FM, MH, PW, AA, AE or AP; omit it otherwise, since airmen with foreign addresses carry no state.',
 };
-/** The sentence a page the size budget cut short of `limit` carries while another page is reachable. */
-const budgetCut = (limit: number, nextOffset: number) =>
-  `The response size budget ended this page before limit ${limit}; more results remain, so repeat the call with offset ${nextOffset}.`;
 /** Notice sentences as callers read them. */
 const limits =
   'Snapshot presence and absence do not determine current certification, operating privileges, training currency, medical fitness, or eligibility; address-withheld airmen are omitted.';
@@ -832,7 +843,7 @@ describe('offline FAA registry queries', () => {
     ).toBe('location_access_disabled');
   });
 
-  it('keeps the one-to-one certificate type aliases and unknown letters', async () => {
+  it('keeps the one-to-one certificate type aliases', async () => {
     const registry = await populated();
     for (const [alias, code] of [
       ['pilot', 'P'],
@@ -841,7 +852,6 @@ describe('offline FAA registry queries', () => {
       ['ground_instructor', 'G'],
       ['mechanic', 'M'],
       ['dispatcher', 'D'],
-      [' z ', 'Z'],
     ] as const)
       expect(
         (
@@ -1001,7 +1011,7 @@ describe('offline FAA registry queries', () => {
     expect(await search({ ratingCodes: ['A/AMEL'] })).toEqual(['A9999001', 'A9999003']);
     expect(await search({ ratingCodes: ['AMEL', 'ASEL'] })).toEqual(['A9999001']);
     expect(await search({ certificateType: 'F', typeRatings: ['B-737'] })).toEqual([]);
-    expect(await search({ certificateType: 'M', certificateLevel: 'A' })).toEqual([]);
+    expect(await search({ certificateType: 'W', certificateLevel: 'U' })).toEqual([]);
     // Filters select people; each match keeps every certificate, the F record included.
     const full = await registry.verifyCertificates({
       mode: 'name',
@@ -1120,14 +1130,15 @@ describe('offline FAA registry queries', () => {
     const reference = await registry.listReference({ topic: 'ratings', limit: 100 });
     const referenceFifty = await registry.listReference({ topic: 'ratings', limit: 50 });
     expect(reference.data).toEqual(referenceFifty.data);
-    // The size budget cuts the 55 ratings short of 50, so both pages also carry the cut sentence.
-    expect(referenceFifty.enrichment.notice).toBe(
-      budgetCut(50, referenceFifty.enrichment.returnedCount),
-    );
+    expect(referenceFifty.enrichment).toMatchObject({
+      returnedCount: 50,
+      nextOffset: 50,
+      notice: '',
+    });
     expect(reference.enrichment).toEqual({
       ...referenceFifty.enrichment,
       appliedFilters: { ...referenceFifty.enrichment.appliedFilters, limit: 50 },
-      notice: `${clamped} ${referenceFifty.enrichment.notice}`,
+      notice: clamped,
     });
     const walked: string[] = [];
     for (let offset: number | null = 0; offset !== null; ) {
@@ -1139,13 +1150,11 @@ describe('offline FAA registry queries', () => {
     expect(new Set(walked).size).toBe(55);
   });
 
-  it('says the size budget cut a page short of limit only when another page is reachable', async () => {
-    // Fifteen long type ratings per person let the budget fit two of the five people per page.
+  it('pages complete rating-heavy people and reference entries at the effective limit', async () => {
     const ids = ['A4000001', 'A4000002', 'A4000003', 'A4000004', 'A4000005'];
     const long = Object.fromEntries(
       Array.from({ length: 15 }, (_, index) => [index + 17, `P/SYNTH-${index}-${'X'.repeat(40)}`]),
     );
-    // Sixty short designators: a clamped type_ratings page fits all 50 within the budget.
     const short = Object.fromEntries(
       Array.from({ length: 60 }, (_, index) => [index + 17, `P/T-${index}`]),
     );
@@ -1167,30 +1176,24 @@ describe('offline FAA registry queries', () => {
     await registry.initialize();
     const search = (paging: { limit?: number; offset?: number }) =>
       registry.verifyCertificates({ mode: 'name', lastName: 'BUDGET', ...paging });
-    const cut = await search({ limit: 50 });
-    expect(cut.enrichment).toMatchObject({
+    const all = await search({ limit: 50 });
+    expect(personIds(all)).toEqual(ids);
+    expect(all.enrichment).toMatchObject({
       totalCount: 5,
-      returnedCount: 2,
-      hasMore: true,
-      nextOffset: 2,
+      returnedCount: 5,
+      hasMore: false,
+      nextOffset: null,
       atPagingCap: false,
     });
-    expect(cut.enrichment.notice).toBe(`${limits} ${locationOff} ${budgetCut(50, 2)}`);
-    // A later page cut again names its own continuation.
-    const second = await search({ limit: 50, offset: 2 });
-    expect(second.enrichment).toMatchObject({ returnedCount: 2, nextOffset: 4 });
-    expect(second.enrichment.notice).toBe(`${limits} ${locationOff} ${budgetCut(50, 4)}`);
-    // A clamped limit keeps both sentences: the clamp, then the cut.
-    const clampedCut = await search({ limit: 100 });
-    expect(personIds(clampedCut)).toEqual(personIds(cut));
-    expect(clampedCut.enrichment.notice).toBe(
-      `${limits} ${locationOff} A limit above 50 returns at most 50. ${budgetCut(50, 2)}`,
+    expect(all.enrichment.notice).toBe(`${limits} ${locationOff}`);
+    const clampedPage = await search({ limit: 100 });
+    expect(personIds(clampedPage)).toEqual(ids);
+    expect(clampedPage.enrichment.notice).toBe(
+      `${limits} ${locationOff} A limit above 50 returns at most 50.`,
     );
-    // A page holding exactly limit entries, with more to come, was not cut.
     const full = await search({ limit: 2 });
     expect(full.enrichment).toMatchObject({ returnedCount: 2, hasMore: true, nextOffset: 2 });
     expect(full.enrichment.notice).toBe(`${limits} ${locationOff}`);
-    // The last page is short because the results end, not because of the budget.
     const last = await search({ limit: 50, offset: 3 });
     expect(last.enrichment).toMatchObject({
       returnedCount: 2,
@@ -1198,7 +1201,6 @@ describe('offline FAA registry queries', () => {
       nextOffset: null,
     });
     expect(last.enrichment.notice).toBe(`${limits} ${locationOff}`);
-    // A clamped page that returns all 50 entries was not cut either.
     const clampedFull = await registry.listReference({ topic: 'type_ratings', limit: 100 });
     expect(clampedFull.enrichment).toMatchObject({
       totalCount: 75,
@@ -1209,14 +1211,13 @@ describe('offline FAA registry queries', () => {
     expect(clampedFull.enrichment.notice).toBe(
       `${limits} ${locationOff} A limit above 50 returns at most 50.`,
     );
-    // A static reference page carries the sentence as its whole notice.
     const ratings = await registry.listReference({ topic: 'ratings', limit: 50 });
-    expect(ratings.enrichment.returnedCount).toBeLessThan(50);
     expect(ratings.enrichment).toMatchObject({
+      returnedCount: 50,
       hasMore: true,
-      nextOffset: ratings.enrichment.returnedCount,
+      nextOffset: 50,
+      notice: '',
     });
-    expect(ratings.enrichment.notice).toBe(budgetCut(50, ratings.enrichment.returnedCount));
   });
 
   it.each(['exact', 'prefix', 'words'] as const)(
@@ -1443,7 +1444,7 @@ describe('offline FAA registry queries', () => {
       ratingCodes: ['A/AMEL', 'ASEL'],
     };
     await registry.verifyCertificates({ ...filters, typeRatings: ['B-737'] });
-    await registry.verifyCertificates({ ...filters, typeRatings: ['NONE-1'] });
+    await registry.verifyCertificates({ ...filters, typeRatings: ['SYNTH-8'] });
     // A hit runs count and page; the zero result adds its name-only count.
     expect(plans).toHaveLength(5);
     for (const plan of plans) {
@@ -1665,7 +1666,9 @@ describe('offline FAA registry queries', () => {
     }
     const identifiers = await registry.listReference({ topic: 'identifiers' });
     expect(identifiers.data.entries[0]!.guidance).toContain('not certificate numbers');
-    expect(identifiers.data.entries[0]!.guidance).toContain('whole leading words by default');
+    expect(identifiers.data.entries[0]!.guidance).toContain(
+      'default words mode matches whole leading words',
+    );
     expect((await registry.listReference({ topic: 'mirror_status' })).data.mirrorStatus).toEqual({
       state: 'missing',
       refreshState: 'idle',
@@ -1934,7 +1937,6 @@ describe('offline FAA registry queries', () => {
 
   it('reports the offset cap using actual remaining people', async () => {
     const ids = Array.from({ length: 10003 }, (_, index) => `A${String(index).padStart(7, '0')}`);
-    // The two people at offsets 10000 and 10001 each fit the size budget alone, but not together.
     const long = Object.fromEntries(
       Array.from({ length: 30 }, (_, index) => [index + 18, `P/SYNTH-${index}-${'X'.repeat(40)}`]),
     );
@@ -1985,20 +1987,19 @@ describe('offline FAA registry queries', () => {
       appliedFilters: { nameMatch: 'words' },
     });
     expect(result.enrichment.notice).toBe(capped);
-    // A page the budget cut at the cap carries the cap sentence alone: no page follows to continue.
-    const cutAtCap = await registry.verifyCertificates({
+    const twoAtCap = await registry.verifyCertificates({
       mode: 'name',
       lastName: 'FIXTURE',
       offset: 10000,
       limit: 2,
     });
-    expect(cutAtCap.enrichment).toMatchObject({
-      returnedCount: 1,
+    expect(twoAtCap.enrichment).toMatchObject({
+      returnedCount: 2,
       hasMore: false,
       nextOffset: null,
       atPagingCap: true,
     });
-    expect(cutAtCap.enrichment.notice).toBe(capped);
+    expect(twoAtCap.enrichment.notice).toBe(capped);
   });
 
   it('returns complete oversized people and advances continuations by the actual returned count', async () => {
@@ -2012,7 +2013,7 @@ describe('offline FAA registry queries', () => {
     const bytes = zipSource(
       sourceFiles({
         pilotBasic: ids.map((id) => basicRow(id)),
-        // Only people the byte budget trims from the first page carry an undocumented rating.
+        // The first person's ratings are documented. The next two have an undocumented slot.
         pilotCert: ids.map((id, index) =>
           certificateRow(id, true, { ...longRatings, ...(index > 0 && { 6: 'P/XYZ' }) }),
         ),
@@ -2025,39 +2026,31 @@ describe('offline FAA registry queries', () => {
       lastName: 'FIXTURE',
       limit: 50,
     });
-    expect(first.data.matches).toHaveLength(1);
-    expect(first.enrichment.notice).not.toContain('raw values are retained');
+    expect(first.data.matches).toHaveLength(4);
     expect(first.data.matches[0]!.certificates[0]!.typeRatings).toHaveLength(99);
     expect(first.enrichment).toMatchObject({
       totalCount: 4,
-      returnedCount: 1,
-      hasMore: true,
-      nextOffset: 1,
+      returnedCount: 4,
+      hasMore: false,
+      nextOffset: null,
     });
-    expect(first.enrichment.notice).toContain('all source credentials are retained');
-    // The budget cut the page to one oversized record: both sentences, the cut first.
-    const oversized =
-      'One complete record exceeds the response byte budget; all source credentials are retained.';
-    expect(first.enrichment.notice).toBe(
-      `${limits} ${locationOff} ${budgetCut(50, 1)} ${oversized}`,
-    );
-    // A limit of 1 returns a full page: the record is oversized, but nothing was cut.
+    expect(first.enrichment.notice).toContain('undocumented code');
     const single = await registry.verifyCertificates({
       mode: 'name',
       lastName: 'FIXTURE',
       limit: 1,
     });
-    expect(personIds(single)).toEqual(personIds(first));
+    expect(personIds(single)).toEqual(personIds(first).slice(0, 1));
     expect(single.enrichment).toMatchObject({ returnedCount: 1, hasMore: true, nextOffset: 1 });
-    expect(single.enrichment.notice).toBe(`${limits} ${locationOff} ${oversized}`);
+    expect(single.enrichment.notice).toBe(`${limits} ${locationOff}`);
     const next = await registry.verifyCertificates({
       mode: 'name',
       lastName: 'FIXTURE',
       limit: 50,
-      offset: first.enrichment.nextOffset!,
+      offset: single.enrichment.nextOffset!,
     });
     expect(next.data.matches[0]!.airman.uniqueId).not.toBe(first.data.matches[0]!.airman.uniqueId);
-    expect(next.enrichment.nextOffset).toBe(2);
+    expect(next.enrichment).toMatchObject({ returnedCount: 3, nextOffset: null });
     expect(next.enrichment.notice).toContain('undocumented code');
   });
 
@@ -2133,6 +2126,22 @@ describe('offline FAA registry queries', () => {
       ).toMatchObject({ totalCount: 0, returnedCount: 0, hasMore: false, nextOffset: null });
     },
   );
+  it('keeps but does not match ZIP+4-like source text with a NUL and a trailing suffix', async () => {
+    const malformed = '01234-1234\0X';
+    const registry = service(
+      true,
+      zipSource(sourceFiles({ pilotBasic: [basicRow(undefined, { 7: malformed })] })),
+    );
+    await registry.initialize();
+    const byId = await registry.verifyCertificates({ mode: 'id', uniqueId: 'A9999999' });
+    expect(byId.data.matches[0]?.airman.zipCode).toBe(malformed);
+    const byZip = await registry.verifyCertificates({
+      mode: 'name',
+      lastName: 'FIXTURE',
+      zipCode: '01234',
+    });
+    expect(byZip.data.matches).toEqual([]);
+  });
 });
 
 describe('per-result source-quality notice', () => {
@@ -2404,7 +2413,11 @@ describe('zero-result notice routing by the filters sent', () => {
     [
       'verify ID mode, ID present, two type ratings missing from one certificate',
       (s) =>
-        s.verifyCertificates({ mode: 'id', uniqueId: 'A9999001', typeRatings: ['ZZ-9', 'ZZ-8'] }),
+        s.verifyCertificates({
+          mode: 'id',
+          uniqueId: 'A9999001',
+          typeRatings: ['SYNTH-8', 'P/SYNTH-9'],
+        }),
       [idHolds('certificate matching the requested type ratings', 'typeRatings'), typeRatingsRule],
     ],
     [
@@ -2414,7 +2427,7 @@ describe('zero-result notice routing by the filters sent', () => {
           mode: 'id',
           uniqueId: 'A9999001',
           ratingCodes: ['ZZ-9'],
-          typeRatings: ['ZZ-8'],
+          typeRatings: ['SYNTH-8'],
         }),
       [idHolds(every, 'ratingCodes or typeRatings'), bothRule],
     ],
@@ -2465,9 +2478,9 @@ describe('zero-result notice routing by the filters sent', () => {
         bothRule,
         /**
          * INSTA is a CFII code, so the alternatives follow the shared ratings sentence; the call
-         * sent type P, so each retry must switch to F.
+         * sent type P and level A, so each retry switches to F and omits the level.
          */
-        alternativesOnF,
+        `${cfiiMei}, with certificateType F and no certificateLevel.`,
       ],
     ],
     [
@@ -2477,7 +2490,7 @@ describe('zero-result notice routing by the filters sent', () => {
           ...name,
           certificateType: 'P',
           certificateLevel: 'A',
-          typeRatings: ['ZZ-9'],
+          typeRatings: ['SYNTH-8'],
         }),
       [
         counted('7 people match', 'certificateType, certificateLevel or typeRatings', every),
@@ -2512,7 +2525,7 @@ describe('zero-result notice routing by the filters sent', () => {
       [
         ['one type rating', ['A/B-737'], typeRatingsRoute],
         ['one type rating in two spellings, collapsed', ['A/B-737', ' a/b-737 '], typeRatingsRoute],
-        ['two type ratings', ['A/B-737', 'ZZ-9'], typeRatingsRule],
+        ['two type ratings', ['A/B-737', 'SYNTH-8'], typeRatingsRule],
       ] as const
     ).map(([label, typeRatings, route]): [string, Search, string[]] => [
       `verify name mode with ${label}, matching one person by name`,
@@ -2538,7 +2551,7 @@ describe('zero-result notice routing by the filters sent', () => {
           ...name,
           state: 'OR',
           ratingCodes: ['ZZ-9'],
-          typeRatings: ['ZZ-8'],
+          typeRatings: ['SYNTH-8'],
         }),
       ['No person matches this name search even without ratingCodes or typeRatings.', fewer],
     ],
@@ -2556,8 +2569,8 @@ describe('zero-result notice routing by the filters sent', () => {
       ],
     ],
     [
-      'verify ID mode with the shorthand cfii, naming the alternatives on F',
-      (s) => s.verifyCertificates({ mode: 'id', uniqueId: 'A9999001', ratingCodes: ['cfii'] }),
+      'verify ID mode with an instrument rating, naming the alternatives on F',
+      (s) => s.verifyCertificates({ mode: 'id', uniqueId: 'A9999001', ratingCodes: ['insth'] }),
       [
         idHolds('certificate matching the requested rating codes', 'ratingCodes'),
         ratingsRoute,
@@ -2672,7 +2685,7 @@ describe('zero-result notice routing by the filters sent', () => {
         s.searchInstructors({
           lastName: 'credential',
           instructorType: 'flight',
-          ratingCodes: ['MEI'],
+          ratingCodes: ['ASME'],
         }),
       [
         instructorsCounted('2 flight instructors match', 'flight instructor', 'the requested code'),
@@ -2683,7 +2696,7 @@ describe('zero-result notice routing by the filters sent', () => {
     [
       'instructors by a name that holds no instructor certificate, with a CFII code',
       (s) =>
-        s.searchInstructors({ lastName: 'credential', firstName: 'bravo', ratingCodes: ['CFII'] }),
+        s.searchInstructors({ lastName: 'credential', firstName: 'bravo', ratingCodes: ['INSTH'] }),
       [noInstructor('flight or ground instructor'), fewer],
     ],
     [
@@ -3607,12 +3620,12 @@ describe('personal-data redaction', () => {
       ],
       [(s) => s.searchInstructors({ ...absent, state: 'WA' }), fewer, withoutState],
       [
-        (s) => s.searchInstructors({ ...absent, ratingCodes: ['ZZ-9'] }),
+        (s) => s.searchInstructors({ ...absent, ratingCodes: ['BASIC'] }),
         `${noInstructor('flight or ground instructor')} ${fewer}`,
         `${noInstructor('flight or ground instructor')} ${identifiersRoute}`,
       ],
       [
-        (s) => s.searchInstructors({ ...absent, state: 'WA', ratingCodes: ['ZZ-9'] }),
+        (s) => s.searchInstructors({ ...absent, state: 'WA', ratingCodes: ['BASIC'] }),
         `${noInstructor('flight or ground instructor')} ${fewer}`,
         `${noInstructor('flight or ground instructor')} ${withoutState}`,
       ],
@@ -3623,7 +3636,7 @@ describe('personal-data redaction', () => {
             ...absent,
             state: 'WA',
             certificateType: 'P',
-            typeRatings: ['ZZ-9'],
+            typeRatings: ['SYNTH-1'],
           }),
         `${nobody} ${fewer}`,
         `${nobody} ${withoutState}`,
@@ -3666,7 +3679,7 @@ describe('personal-data redaction', () => {
   it('counts a redacted full-name instructor search without its rating codes, itself an allowed call', async () => {
     const service = registry(true);
     const { lastName, firstName } = full;
-    const result = await service.searchInstructors({ lastName, firstName, ratingCodes: ['MEI'] });
+    const result = await service.searchInstructors({ lastName, firstName, ratingCodes: ['ASME'] });
     expect(result.enrichment).toMatchObject({
       totalCount: 0,
       piiRedacted: true,
@@ -3679,7 +3692,7 @@ describe('personal-data redaction', () => {
       lastName,
       firstName,
       instructorType: 'ground',
-      ratingCodes: ['MEI'],
+      ratingCodes: ['ASME'],
     });
     expect(ground.enrichment.notice).toBe(
       `${limits} ${redactionNotice} ${absence} ${noInstructor('ground instructor')} ${identifiersRoute}`,

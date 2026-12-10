@@ -19,6 +19,9 @@ import {
   type Certificate,
   type CertificateMatch,
   type Code,
+  type CountData,
+  type CountInput,
+  type CredentialInput,
   type Identity,
   type IdentityInput,
   type InstructorInput,
@@ -42,10 +45,20 @@ import {
   type VerifyInput,
 } from './contracts.js';
 import {
+  type CodeFilter,
+  certificateWhere,
+  codeLabel,
+  resolveCredentials,
+  type Where,
+} from './credential-filters.js';
+import {
+  foldName,
   isMalformedSlot,
   MONTH_DAY_YEAR,
   MONTH_YEAR,
+  NAME_PUNCTUATION,
   normalizeName,
+  SCHEMA_VERSION,
   UNIQUE_ID,
   YEAR_MONTH_DAY,
 } from './importer.js';
@@ -80,7 +93,6 @@ const identityFilters = ['lastName', 'firstName', 'state', 'city', 'zipCode'] as
 const nameKeys = [...identityFilters, 'nameMatch'];
 const identityKeys = ['mode', 'uniqueId', ...nameKeys];
 const pageKeys = ['limit', 'offset'];
-const pageBudget = 24 * 1024;
 const maxLimit = 50;
 const limitClamped = `A limit above ${maxLimit} returns at most ${maxLimit}.`;
 /** A rating code or type-rating designator. */
@@ -88,10 +100,6 @@ const codePart = /^[A-Z0-9 -]{1,30}$/;
 /** One uppercase letter: a certificate type, a certificate level, or the level before a filter's slash. */
 const singleLetter = /^[A-Z]$/;
 type Row = Record<string, string | null>;
-interface Where {
-  bindings: string[];
-  sql: string;
-}
 interface NormalizedName {
   city?: string;
   firstName?: string;
@@ -101,11 +109,6 @@ interface NormalizedName {
   zipCode?: string;
 }
 type Selector = { mode: 'id'; uniqueId: string } | ({ mode: 'name' } & NormalizedName);
-/** A normalized rating filter: a bare code matches any level, `level/code` that level only. */
-interface CodeFilter {
-  code: string;
-  level?: string;
-}
 type Reason = 'invalid_identity' | 'invalid_filter' | 'missing_search_filter';
 /** Reject with a hint; in a name search the name gate will refuse, the hint also names that search. */
 function fail(reason: Reason, message: string, hint?: string, serving?: Serving): never {
@@ -134,6 +137,11 @@ const fieldRules = {
     reason: 'invalid_filter',
     expected: 'a two-letter USPS state, territory, or military code',
     hint: `Send state as a two-letter USPS code: a state such as WA, or ${joined(NON_STATE_CODES, 'or')}; omit it otherwise, since airmen with foreign addresses carry no state.`,
+  },
+  groupBy: {
+    reason: 'invalid_filter',
+    expected: 'state or region',
+    hint: 'Send groupBy as state or region to choose the geography axis.',
   },
   city: {
     reason: 'invalid_filter',
@@ -208,12 +216,12 @@ const redactedRules: Partial<Record<Field, { expected?: string; hint: string }>>
   },
 };
 /** Reject one field by name and the form the serving mode accepts. */
-function invalid(field: Field, serving?: Serving): never {
+function invalid(field: Field, serving?: Serving, format?: string): never {
   const { reason, expected, hint } = {
     ...fieldRules[field],
     ...(serving?.redacted && redactedRules[field]),
   };
-  fail(reason, `${field} must be ${expected}.`, hint, serving);
+  fail(reason, `${field} must be ${format ?? expected}.`, hint, serving);
 }
 const idModeHint =
   'In mode id send uniqueId without name, location, or nameMatch fields; to search by name, use mode name without uniqueId.';
@@ -331,15 +339,26 @@ function nameGate(name: NormalizedName, serving: Serving, hint: string) {
   ];
   if (problems.length) redactionRefusal(problems.join(' and '), hint);
 }
+/** A code outside the USPS set cannot be a state selector. */
+function stateCode(value: string | undefined, serving?: Serving): string | undefined {
+  const state = text(value, 'state', { ...(serving && { serving }) });
+  if (state && !STATE_CODES.has(state)) invalid('state', serving);
+  return state;
+}
 /** Name and location field formats; the caller runs the location gate first. */
 function names(input: NameInput, serving: Serving): NormalizedName {
   const lastName = text(input.lastName, 'lastName', { serving }),
     firstName = text(input.firstName, 'firstName', { serving });
-  const state = text(input.state, 'state', { serving }),
+  for (const [field, term] of [
+    ['lastName', lastName],
+    ['firstName', firstName],
+  ] as const) {
+    if (term && !foldName(term))
+      invalid(field, serving, 'nonempty after removing periods and apostrophes');
+  }
+  const state = stateCode(input.state, serving),
     city = text(input.city, 'city', { serving }),
     rawZip = text(input.zipCode, 'zipCode', { serving });
-  // A code outside the set can never match a record, so it fails instead of returning an empty page.
-  if (state && !STATE_CODES.has(state)) invalid('state', serving);
   if (rawZip && !/^\d{5}(?:-?\d{4})?$/.test(rawZip)) invalid('zipCode', serving);
   const zipCode = rawZip?.length === 9 ? `${rawZip.slice(0, 5)}-${rawZip.slice(5)}` : rawZip;
   const nameMatch = input.nameMatch ?? 'words';
@@ -427,23 +446,45 @@ function codeFilters(
   if (!Array.isArray(values) || values.length < 1 || values.length > 11) invalid(field, serving);
   const filters = new Map<string, CodeFilter>();
   for (const value of values) {
-    const normalized = text(value, field, { max: Number.POSITIVE_INFINITY, serving });
-    if (!normalized) invalid(field, serving);
+    const checked = text(value, field, { max: Number.POSITIVE_INFINITY, serving });
+    if (!checked) invalid(field, serving);
+    // Keep exact spacing in type designators until the snapshot's separator-folded lookup.
+    const normalized =
+      field === 'typeRatings' ? value.trim().replace(/\s/gu, ' ').toUpperCase() : checked;
     const slash = normalized.indexOf('/');
     const level = slash < 0 ? undefined : normalized.slice(0, slash).trim();
     const code = slash < 0 ? normalized : normalized.slice(slash + 1).trim();
     if (!codePart.test(code) || (level !== undefined && !singleLetter.test(level)))
       invalid(field, serving);
-    filters.set(level === undefined ? code : `${level}/${code}`, {
-      code,
-      ...(level !== undefined && { level }),
-    });
+    const filter = { code, ...(level !== undefined && { level }) };
+    filters.set(codeLabel(filter), filter);
   }
   return [...filters.values()];
 }
-/** The echoed form of a rating filter. */
-function codeLabel({ code, level }: CodeFilter): string {
-  return level === undefined ? code : `${level}/${code}`;
+/** Shared syntax validation happens before any snapshot acquisition. */
+function normalizedCredentials(input: CredentialInput, serving: Serving) {
+  const certificateType = typeCode(input.certificateType, serving);
+  const level = levelCode(input.certificateLevel, certificateType, serving);
+  return {
+    types: certificateType ? [certificateType] : [],
+    ...(level && { level }),
+    ratings: codeFilters(input.ratingCodes, 'ratingCodes', serving),
+    typeRatings: codeFilters(input.typeRatings, 'typeRatings', serving),
+  };
+}
+/** Expose only the canonical form used in the predicate. */
+function credentialEcho({
+  types: [certificateType],
+  level,
+  ratings,
+  typeRatings,
+}: ReturnType<typeof resolveCredentials>) {
+  return {
+    ...(certificateType && { certificateType }),
+    ...(level && { certificateLevel: level }),
+    ...(ratings?.length && { ratingCodes: ratings.map(codeLabel) }),
+    ...(typeRatings?.length && { typeRatings: typeRatings.map(codeLabel) }),
+  };
 }
 /** Whether one returned rating slot satisfies a filter. */
 function matchesFilter(rating: Rating, filter: CodeFilter): boolean {
@@ -452,21 +493,51 @@ function matchesFilter(rating: Rating, filter: CodeFilter): boolean {
   );
 }
 /**
+ * A legacy key can fold to the requested first character only if it starts with that character
+ * or with removable punctuation. Use the old BINARY index to exclude the other keys.
+ */
+function legacyNameCandidates(column: string, first: number): Where {
+  const bindings: string[] = [];
+  const ranges = [
+    first,
+    ...Array.from(NAME_PUNCTUATION, (character) => character.charCodeAt(0)),
+  ].map((point) => {
+    bindings.push(String.fromCodePoint(point));
+    if (point === 0x10ffff) return `${column}>=?`;
+    bindings.push(String.fromCodePoint(point === 0xd7ff ? 0xe000 : point + 1));
+    return `(${column}>=? AND ${column}<?)`;
+  });
+  return { sql: `(${ranges.join(' OR ')})`, bindings };
+}
+/**
  * Equalities and BINARY index ranges over normalized names, so `%`, `_`, and `\` stay literal. A
  * whole-word range `TERM ` to `TERM!` holds exactly the values continuing with a space (U+0020 is
  * followed by U+0021). A prefix range ends before the term followed by U+10FFFF, the highest code
  * point; only a continuation that itself starts with that noncharacter falls outside it.
  */
-function identityWhere(value: Selector | NormalizedName): Where {
+function identityWhere(value: Selector | NormalizedName, schemaVersion: number): Where {
   if ('uniqueId' in value) return { sql: 'a.unique_id=?', bindings: [value.uniqueId] };
   const clauses = ["v.origin='basic'"],
     bindings: string[] = [];
-  for (const [key, column] of [
+  for (const [key, stored] of [
     ['lastName', 'v.last_name_normalized'],
     ['firstName', 'v.first_name_normalized'],
   ] as const) {
-    const term = value[key];
-    if (!term) continue;
+    const name = value[key];
+    if (!name) continue;
+    const term = foldName(name);
+    let column: string = stored;
+    if (schemaVersion !== SCHEMA_VERSION) {
+      // Lone surrogate input is encoded as U+FFFD by SQLite bindings. Leave those rare terms to
+      // the folded predicate directly rather than inferring a BINARY range from their JS value.
+      const first = term.codePointAt(0);
+      if (first !== undefined && term.isWellFormed()) {
+        const candidates = legacyNameCandidates(stored, first);
+        clauses.push(candidates.sql);
+        bindings.push(...candidates.bindings);
+      }
+      column = `faa_fold_name(${stored})`;
+    }
     if (value.nameMatch === 'exact') {
       clauses.push(`${column}=?`);
       bindings.push(term);
@@ -487,43 +558,22 @@ function identityWhere(value: Selector | NormalizedName): Where {
     bindings.push(value.city);
   }
   if (value.zipCode) {
-    clauses.push("REPLACE(v.zip_code,'-','')=?");
-    bindings.push(value.zipCode.replace('-', ''));
+    if (value.zipCode.length === 5) {
+      const extension = '[0-9][0-9][0-9][0-9]';
+      // SQLite GLOB stops at NUL. Such a ZIP is preserved as source text but is not a valid shape.
+      clauses.push(
+        '(v.zip_code=? OR ((v.zip_code GLOB ? OR v.zip_code GLOB ?) AND instr(v.zip_code,char(0))=0))',
+      );
+      bindings.push(value.zipCode, `${value.zipCode}-${extension}`, `${value.zipCode}${extension}`);
+    } else {
+      clauses.push('v.zip_code IN (?,?)');
+      bindings.push(value.zipCode, value.zipCode.replace('-', ''));
+    }
   }
   return {
     sql: `a.unique_id IN (SELECT v.unique_id FROM identity_variants v WHERE ${clauses.join(' AND ')})`,
     bindings,
   };
-}
-/**
- * Predicates over one certificate `c`: any of the types (none means any type), its own level, then
- * each rating and type-rating slot. A slot's `level/` is the slot's level, not the certificate's.
- */
-function certificateWhere(
-  types: string[],
-  {
-    level,
-    ratings = [],
-    typeRatings = [],
-  }: { level?: string; ratings?: CodeFilter[]; typeRatings?: CodeFilter[] } = {},
-): Where {
-  const bindings = [...types],
-    clauses = types.length ? [`c.type IN (${types.map(() => '?').join(',')})`] : [];
-  if (level) {
-    clauses.push('c.level=?');
-    bindings.push(level);
-  }
-  for (const [kind, filters] of [
-    ['rating', ratings],
-    ['type_rating', typeRatings],
-  ] as const)
-    for (const { code, level: slotLevel } of filters) {
-      clauses.push(
-        `EXISTS(SELECT 1 FROM ratings r WHERE r.record_id=c.record_id AND r.kind='${kind}' AND r.code=?${slotLevel === undefined ? '' : ' AND r.level_code=?'})`,
-      );
-      bindings.push(code, ...(slotLevel === undefined ? [] : [slotLevel]));
-    }
-  return { sql: clauses.join(' AND '), bindings };
 }
 function identity(row: Row, location: boolean): Identity {
   return {
@@ -728,8 +778,13 @@ function joined(items: readonly string[], word: 'and' | 'or'): string {
  */
 function alternativesRetry(sent: SentFilters): string | undefined {
   if (sent.tool === 'faa_airmen_verify_certificate')
-    return sent.certificateType === 'F' ? undefined : 'certificateType F';
+    return flightRetry(sent.certificateType, sent.credentials.includes('certificateLevel'));
   return sent.instructorType === 'ground' ? 'instructorType flight or both' : undefined;
+}
+/** Changing to F must also clear the original certificate level. */
+function flightRetry(type: string | undefined, hasLevel: boolean): string | undefined {
+  if (type === 'F') return hasLevel ? 'no certificateLevel' : undefined;
+  return hasLevel ? 'certificateType F and no certificateLevel' : 'certificateType F';
 }
 /** Name and location filters a retry may drop: never a required one, never the only filter left. */
 function droppable(sent: SentFilters): string[] {
@@ -858,68 +913,40 @@ function single(
     piiRedacted: serving.redacted,
   };
 }
-/** Page within the byte budget; enrichment is built for the exact slice returned. */
-function finalPage<T>(
-  entries: T[],
+/** Describe the complete entries returned and the next reachable offset. */
+function pageEnrichment(
+  returnedCount: number,
   total: number,
-  page: Required<Paging>,
-  enrichmentFor: (selected: T[]) => SingleEnrichment,
+  offset: number,
+  enrichment: SingleEnrichment,
   empty: string,
   clamped: boolean,
-): { entries: T[]; enrichment: ListEnrichment } {
-  let selected = entries;
-  const responseBytes = () => {
-    const payload = { entries: selected, enrichment: enrichmentFor(selected) };
-    /** Include JSON-escaped pretty content, structured data, labels, links, and pagination. */
-    return (
-      Buffer.byteLength(JSON.stringify(payload)) +
-      Buffer.byteLength(JSON.stringify(JSON.stringify(payload, null, 2))) +
-      4096
-    );
-  };
-  while (selected.length > 1 && responseBytes() > pageBudget) selected = selected.slice(0, -1);
-  const returnedCount = selected.length,
-    next = page.offset + returnedCount;
-  const remaining = returnedCount > 0 && next < total,
-    atPagingCap = remaining && next > 10000,
-    hasMore = remaining && !atPagingCap;
+): ListEnrichment {
+  const next = offset + returnedCount;
+  const remaining = returnedCount > 0 && next < total;
+  const atPagingCap = remaining && next > 10000;
+  const hasMore = remaining && !atPagingCap;
   const extra =
     total === 0
       ? empty
-      : page.offset >= total
+      : offset >= total
         ? 'This page is past the available results; repeat the same tool with offset 0.'
         : '';
-  const oversized = selected.length === 1 && responseBytes() > pageBudget;
-  /**
-   * Without it a cut page reads like the last one to a caller that stops at returnedCount < limit.
-   * The estimate never measures the page sentences; its 4096-byte reserve covers them.
-   */
-  const cut = returnedCount < entries.length && hasMore;
-  const enrichment = enrichmentFor(selected);
   return {
-    entries: selected,
-    enrichment: {
-      ...enrichment,
-      totalCount: total,
-      returnedCount,
-      hasMore,
-      nextOffset: hasMore ? next : null,
-      atPagingCap,
-      notice: [
-        enrichment.notice,
-        extra,
-        clamped ? limitClamped : '',
-        atPagingCap ? 'Narrow the filters to reach remaining results within the offset cap.' : '',
-        cut
-          ? `The response size budget ended this page before limit ${page.limit}; more results remain, so repeat the call with offset ${next}.`
-          : '',
-        oversized
-          ? 'One complete record exceeds the response byte budget; all source credentials are retained.'
-          : '',
-      ]
-        .filter(Boolean)
-        .join(' '),
-    },
+    ...enrichment,
+    totalCount: total,
+    returnedCount,
+    hasMore,
+    nextOffset: hasMore ? next : null,
+    atPagingCap,
+    notice: [
+      enrichment.notice,
+      extra,
+      clamped ? limitClamped : '',
+      atPagingCap ? 'Narrow the filters to reach remaining results within the offset cap.' : '',
+    ]
+      .filter(Boolean)
+      .join(' '),
   };
 }
 
@@ -945,7 +972,6 @@ interface PeopleQuery<T> {
   ratingCodes: string[];
   /** The certificates a result returns: the only records its source-quality check reads. */
   returned(match: T): Certificate[];
-  selector: Selector | NormalizedName;
   tool: PersonTool;
 }
 
@@ -1016,26 +1042,28 @@ export class AirmenRegistryService {
     }
   }
   private people<T>(
-    query: PeopleQuery<T>,
+    selectorValue: Selector | NormalizedName,
+    getQuery: (db: SnapshotDatabase) => PeopleQuery<T>,
     ctx?: Context,
   ): Promise<QueryResult<{ matches: T[] }, ListEnrichment>> {
-    const { selector: selectorValue, page } = query;
-    const identity = identityWhere(selectorValue);
-    /** The identity predicate, narrowed to people holding one certificate that `qualify` matches. */
-    const holding = (qualify?: Where): Where =>
-      qualify
-        ? {
-            sql: `${identity.sql} AND EXISTS(SELECT 1 FROM certificates c WHERE c.unique_id=a.unique_id AND ${qualify.sql})`,
-            bindings: [...identity.bindings, ...qualify.bindings],
-          }
-        : identity;
-    const where = holding(query.qualify);
     return this.read(
       Boolean(
         ('city' in selectorValue && selectorValue.city) ||
           ('zipCode' in selectorValue && selectorValue.zipCode),
       ),
       (lease) => {
+        const query = getQuery(lease.db);
+        const { page } = query;
+        const identity = identityWhere(selectorValue, lease.metadata.schemaVersion);
+        /** Narrow the identity predicate to people holding one qualifying certificate. */
+        const holding = (qualify?: Where): Where =>
+          qualify
+            ? {
+                sql: `${identity.sql} AND EXISTS(SELECT 1 FROM certificates c WHERE c.unique_id=a.unique_id AND ${qualify.sql})`,
+                bindings: [...identity.bindings, ...qualify.bindings],
+              }
+            : identity;
+        const where = holding(query.qualify);
         const count = ({ sql, bindings }: Where) =>
           lease.db
             .prepare<{ n: number }>(`SELECT COUNT(*) n FROM airmen a WHERE ${sql}`)
@@ -1093,22 +1121,21 @@ export class AirmenRegistryService {
               }),
           };
         };
-        const finalized = finalPage(
-          matches,
+        const enrichment = pageEnrichment(
+          matches.length,
           total,
-          page,
-          (selected) =>
-            single(
-              lease.provenance,
-              query.filters,
-              this.serving,
-              '',
-              hasSourceQualityIssue(selected.flatMap(query.returned)),
-            ),
+          page.offset,
+          single(
+            lease.provenance,
+            query.filters,
+            this.serving,
+            '',
+            hasSourceQualityIssue(matches.flatMap(query.returned)),
+          ),
           total === 0 ? zeroResultNotice(sent()) : '',
           query.clamped,
         );
-        return { data: { matches: finalized.entries }, enrichment: finalized.enrichment };
+        return { data: { matches }, enrichment };
       },
       ctx,
     );
@@ -1122,38 +1149,96 @@ export class AirmenRegistryService {
     const serving = searchServing(input, this.serving);
     const selected = selector(input, serving),
       { page, clamped } = paging(input, serving),
-      certificateType = typeCode(input.certificateType, serving),
-      certificateLevel = levelCode(input.certificateLevel, certificateType, serving),
-      ratings = codeFilters(input.ratingCodes, 'ratingCodes', serving),
-      typeRatings = codeFilters(input.typeRatings, 'typeRatings', serving);
+      filters = normalizedCredentials(input, serving);
     if (selected.mode === 'name') nameGate(selected, serving, personHint);
-    const echo = {
-      ...(certificateType && { certificateType }),
-      ...(certificateLevel && { certificateLevel }),
-      ...(ratings.length && { ratingCodes: ratings.map(codeLabel) }),
-      ...(typeRatings.length && { typeRatings: typeRatings.map(codeLabel) }),
-    };
-    const credentials = CREDENTIAL_FILTERS.filter((filter) => filter in echo);
     return this.people(
-      {
-        tool: 'faa_airmen_verify_certificate',
-        selector: selected,
-        page,
-        clamped,
-        ...(certificateType && { certificateType }),
-        filters: { ...selected, ...page, ...echo },
-        credentials,
-        codeCount: ratings.length + typeRatings.length,
-        ratingCodes: ratings.map(({ code }) => code),
-        ...(credentials.length && {
-          qualify: certificateWhere(certificateType ? [certificateType] : [], {
-            ...(certificateLevel && { level: certificateLevel }),
-            ratings,
-            typeRatings,
-          }),
-        }),
-        project: (airman, certificates) => ({ airman, certificates }),
-        returned: (match) => match.certificates,
+      selected,
+      (db) => {
+        const resolved = resolveCredentials(
+          db,
+          filters,
+          flightRetry(filters.types[0], filters.level !== undefined),
+        );
+        const echo = credentialEcho(resolved);
+        const credentials = CREDENTIAL_FILTERS.filter((filter) => filter in echo);
+        return {
+          tool: 'faa_airmen_verify_certificate',
+          page,
+          clamped,
+          ...(echo.certificateType && { certificateType: echo.certificateType }),
+          filters: { ...selected, ...page, ...echo },
+          credentials,
+          codeCount: (echo.ratingCodes?.length ?? 0) + (echo.typeRatings?.length ?? 0),
+          ratingCodes: filters.ratings.map(({ code }) => code),
+          ...(credentials.length && { qualify: certificateWhere(resolved.types, resolved) }),
+          project: (airman, certificates) => ({ airman, certificates }),
+          returned: (match) => match.certificates,
+        };
+      },
+      ctx,
+    );
+  }
+  /** Count each primary BASIC identity once, without reading or returning person records. */
+  countAirmen(input: CountInput, ctx?: Context): Promise<QueryResult<CountData>> {
+    keys(input, ['groupBy', 'state', ...CREDENTIAL_FILTERS]);
+    const { groupBy } = input;
+    if (groupBy !== 'state' && groupBy !== 'region') invalid('groupBy');
+    const state = stateCode(input.state);
+    const filters = normalizedCredentials(input, this.serving);
+    return this.read(
+      false,
+      ({ db, provenance }) => {
+        const resolved = resolveCredentials(
+          db,
+          filters,
+          flightRetry(filters.types[0], filters.level !== undefined),
+        );
+        const credential = certificateWhere(resolved.types, resolved);
+        const states = [...STATE_CODES];
+        /** A foreign province can share a USPS abbreviation. The FAA records USPS addresses as USA. */
+        const group =
+          groupBy === 'region'
+            ? "NULLIF(a.region,'')"
+            : state
+              ? 'a.state'
+              : `CASE WHEN a.country='USA' AND a.state IN (${states.map(() => '?').join(',')}) THEN a.state END`;
+        const clauses = [
+          ...(state ? ["a.country='USA' AND a.state=?"] : []),
+          ...(credential.sql
+            ? [
+                `EXISTS(SELECT 1 FROM certificates c WHERE c.unique_id=a.unique_id AND ${credential.sql})`,
+              ]
+            : []),
+        ];
+        const rows = db
+          .prepare<{ code: string | null; count: number }>(
+            `SELECT ${group} AS code, COUNT(*) AS count FROM airmen a ${clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''} GROUP BY 1 ORDER BY 1`,
+          )
+          .all(
+            ...(groupBy === 'state' && !state ? states : []),
+            ...(state ? [state] : []),
+            ...credential.bindings,
+          );
+        const groups = rows.flatMap(({ code, count }) => (code === null ? [] : [{ code, count }]));
+        const missing = rows.find(({ code }) => code === null)?.count ?? 0;
+        const totalCount = rows.reduce((total, { count }) => total + count, 0);
+        return {
+          data: {
+            groups,
+            totalCount,
+            ...(groupBy === 'state'
+              ? { groupBy, noState: missing }
+              : { groupBy, noRegion: missing }),
+          },
+          enrichment: single(
+            provenance,
+            { groupBy, ...(state && { state }), ...credentialEcho(resolved) },
+            this.serving,
+            totalCount
+              ? ''
+              : 'No primary BASIC identity matched these filters in the releasable snapshot.',
+          ),
+        };
       },
       ctx,
     );
@@ -1169,9 +1254,9 @@ export class AirmenRegistryService {
       { page, clamped } = paging(input, serving);
     if (selected.mode === 'name') nameGate(selected, serving, personHint);
     return this.people(
-      {
+      selected,
+      () => ({
         tool: 'faa_airmen_verify_remote_pilot',
-        selector: selected,
         page,
         clamped,
         filters: { ...selected, ...page, certificateType: 'U' },
@@ -1184,7 +1269,7 @@ export class AirmenRegistryService {
           remotePilotCertificates: records.filter((record) => record.type.code === 'U'),
         }),
         returned: (match) => match.remotePilotCertificates,
-      },
+      }),
       ctx,
     );
   }
@@ -1215,34 +1300,41 @@ export class AirmenRegistryService {
     const types =
       instructorType === 'flight' ? ['F'] : instructorType === 'ground' ? ['G'] : ['F', 'G'];
     return this.people(
-      {
-        tool: 'faa_airmen_search_instructors',
-        selector: selected,
-        page,
-        clamped,
-        filters: {
-          ...selected,
-          ...page,
-          instructorType,
-          ratingCodes: ratings.map(codeLabel),
-          ratingSemantics: 'all codes on the same qualifying certificate',
-        },
-        credentials: ratings.length ? ['ratingCodes'] : [],
-        codeCount: ratings.length,
-        ratingCodes: ratings.map(({ code }) => code),
-        instructor: { type: instructorType, certificate: certificateWhere(types) },
-        qualify: certificateWhere(types, { ratings }),
-        project: (airman, records) => ({
-          airman,
-          instructorCertificates: records.filter(
-            (record) =>
-              types.includes(record.type.code) &&
-              ratings.every((filter) =>
-                record.ratings.some((rating) => matchesFilter(rating, filter)),
-              ),
-          ),
-        }),
-        returned: (match) => match.instructorCertificates,
+      selected,
+      (db) => {
+        resolveCredentials(
+          db,
+          { types, ratings },
+          instructorType === 'ground' ? 'instructorType flight or both' : undefined,
+        );
+        return {
+          tool: 'faa_airmen_search_instructors',
+          page,
+          clamped,
+          filters: {
+            ...selected,
+            ...page,
+            instructorType,
+            ratingCodes: ratings.map(codeLabel),
+            ratingSemantics: 'all codes on the same qualifying certificate',
+          },
+          credentials: ratings.length ? ['ratingCodes'] : [],
+          codeCount: ratings.length,
+          ratingCodes: ratings.map(({ code }) => code),
+          instructor: { type: instructorType, certificate: certificateWhere(types) },
+          qualify: certificateWhere(types, { ratings }),
+          project: (airman, records) => ({
+            airman,
+            instructorCertificates: records.filter(
+              (record) =>
+                types.includes(record.type.code) &&
+                ratings.every((filter) =>
+                  record.ratings.some((rating) => matchesFilter(rating, filter)),
+                ),
+            ),
+          }),
+          returned: (match) => match.instructorCertificates,
+        };
       },
       ctx,
     );
@@ -1374,17 +1466,18 @@ export class AirmenRegistryService {
       const enrichment = provenance
         ? single(provenance, appliedFilters, this.serving)
         : { provenance: null, appliedFilters, notice: '', piiRedacted: this.serving.redacted };
-      const result = finalPage(
-        filtered.slice(page.offset, page.offset + page.limit),
+      const entriesOnPage = filtered.slice(page.offset, page.offset + page.limit);
+      const pagingEnrichment = pageEnrichment(
+        entriesOnPage.length,
         filtered.length,
-        page,
-        () => enrichment,
+        page.offset,
+        enrichment,
         'No reference entry matched; retry faa_airmen_list_reference without filter.',
         clamped,
       );
       return {
-        data: { topic, entries: result.entries, ...(mirrorStatus && { mirrorStatus }) },
-        enrichment: result.enrichment,
+        data: { topic, entries: entriesOnPage, ...(mirrorStatus && { mirrorStatus }) },
+        enrichment: pagingEnrichment,
       };
     };
     if (topic === 'type_ratings')
