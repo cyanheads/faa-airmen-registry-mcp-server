@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.4.1](changelog/0.4.x/0.4.1.md) — 2026-12-19
+
+List tools return up to 500 entries per page and let you follow matches past offset 10,000 by default.
+
 ## [0.4.0](changelog/0.4.x/0.4.0.md) — 2026-12-10
 
 Count distinct airmen by state or FAA region
