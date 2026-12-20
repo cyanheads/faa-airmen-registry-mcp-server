@@ -4,6 +4,7 @@
  */
 import type { SqlValue } from '@cyanheads/mcp-ts-core/mirror';
 import type { MirrorStage } from './mirror-error.js';
+import type { AcquiredSource } from './source.js';
 
 /** FAA source family, independent of certificate type. */
 export type SourceFamily = 'pilot' | 'nonpilot';
@@ -19,11 +20,9 @@ export interface SnapshotDatabase {
 }
 
 /** Persisted metadata contains only source provenance and aggregate counts. */
-export interface SnapshotMetadata {
-  archiveUrl: string;
+export interface SnapshotMetadata extends AcquiredSource {
   complete: true;
   counts: { airmen: number; certificates: number; ratings: number; medicalRecords: number };
-  downloadedAt: string;
   fileCounts: Record<string, number>;
   generationId: string;
   importedAt: string;
@@ -31,8 +30,6 @@ export interface SnapshotMetadata {
   publishedAt?: string;
   referenceVersion: number;
   schemaVersion: number;
-  sha256: string;
-  snapshotMonth: string;
   sourceName: string;
   sourcePageUrl: string;
   warnings: { unknownCodes: number; malformedDates: number; malformedRatings: number };

@@ -100,6 +100,33 @@ describe('faa-airmen-registry-mirror CLI', () => {
     expect(result.stderr).toBe('');
   });
 
+  it('keeps the original provenance when only the FAA page changes', async () => {
+    await initialized();
+    const original = JSON.parse((await cli('status')).stdout).provenance;
+    expect(original).not.toHaveProperty('uploadDate');
+    const sameArchive = new AirmenMirror(
+      { mirrorDir: directory, includeLocation: false, staleAfterDays: 45, redactPii: false },
+      { fetch: sourceFetch(zipSource(), '<dd id="uploadDate">October 2, 2026</dd>') },
+    );
+    await sameArchive.refresh();
+    expect(JSON.parse((await cli('status')).stdout).provenance).toEqual(original);
+  });
+
+  it('reports the FAA calendar saved with the imported generation', async () => {
+    const dates =
+      '<dd id="uploadDate">October 2, 2026</dd><dd id="createDate">October 1, 2026</dd><dd id="nextUploadDate">November 2, 2026</dd>';
+    await new AirmenMirror(
+      { mirrorDir: directory, includeLocation: false, staleAfterDays: 45, redactPii: false },
+      { fetch: sourceFetch(zipSource(), dates) },
+    ).initialize();
+    expect(JSON.parse((await cli('status')).stdout).provenance).toMatchObject({
+      uploadDate: '2026-10-02',
+      fileCreationDate: '2026-10-01',
+      nextUploadDate: '2026-11-02',
+      schemaVersion: 2,
+    });
+  });
+
   it('rejects a missing, unknown or extra argument with usage naming prune and exit 1', async () => {
     for (const args of [[], ['unknown'], ['status', 'extra']]) {
       const result = await cli(...args);

@@ -5,6 +5,7 @@
 import { createHash } from 'node:crypto';
 import { open, rm } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
+import { z } from 'zod';
 import { MirrorError, safeMirrorError } from './mirror-error.js';
 import { FAA_SOURCE_URL } from './reference.js';
 
@@ -16,12 +17,56 @@ export const ATTEMPT_TIMEOUT_MS = 180_000;
 export const ACQUISITION_DEADLINE_MS = 600_000;
 const FAA_HOSTS = new Set(['www.faa.gov', 'faa.gov', 'registry.faa.gov']);
 
+interface FaaCalendar {
+  fileCreationDate?: string;
+  nextUploadDate?: string;
+  uploadDate?: string;
+}
+
 /** Acquisition metadata is independent of the local archive filename. */
-export interface AcquiredSource {
+export interface AcquiredSource extends FaaCalendar {
   archiveUrl: string;
   downloadedAt: string;
   sha256: string;
   snapshotMonth: string;
+}
+
+const months = [
+  'January',
+  'February',
+  'March',
+  'April',
+  'May',
+  'June',
+  'July',
+  'August',
+  'September',
+  'October',
+  'November',
+  'December',
+];
+const calendarDate = z.iso.date();
+
+/** Only the FAA's paragraph and break tags can occur inside a date. A broken field stops at the next tag. */
+function faaCalendar(page: string): FaaCalendar {
+  const dates: FaaCalendar = {};
+  for (const [, attributes, body] of page.matchAll(
+    /<dd\b([^<>]*)>((?:[^<]|<\/?p>|<br\s*\/?>)*)<\/dd\s*>/gi,
+  )) {
+    if (!attributes || !body) continue;
+    const id = /\sid\s*=\s*["'](uploadDate|nextUploadDate|createDate)["']/.exec(attributes)?.[1];
+    if (!id) continue;
+    const text = body.replaceAll(/<[^>]*>|&nbsp;/gi, ' ').trim();
+    const [, name, day, year] = /^([A-Za-z]+)\s+(\d{1,2}),\s+(\d{4})$/.exec(text) ?? [];
+    if (!name || !day || !year) continue;
+    const month = months.indexOf(name) + 1;
+    const iso = `${year}-${String(month).padStart(2, '0')}-${day.padStart(2, '0')}`;
+    if (!calendarDate.safeParse(iso).success) continue;
+    if (id === 'createDate') dates.fileCreationDate = iso;
+    else if (id === 'uploadDate') dates.uploadDate = iso;
+    else dates.nextUploadDate = iso;
+  }
+  return dates;
 }
 
 class HttpFailure extends Error {
@@ -233,5 +278,5 @@ async function download(
       if (!response.body.locked) await response.body.cancel();
     }
   }, deadline);
-  return { ...selected, ...downloaded, downloadedAt: clock().toISOString() };
+  return { ...selected, ...downloaded, ...faaCalendar(page), downloadedAt: clock().toISOString() };
 }

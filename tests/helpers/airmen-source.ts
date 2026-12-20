@@ -133,11 +133,11 @@ export function zipSource(files = sourceFiles(), corruptCrc = false): Buffer {
 }
 
 /** Network boundary fake; rejects every URL outside the two expected requests. */
-export function sourceFetch(archive: Uint8Array): typeof fetch {
+export function sourceFetch(archive: Uint8Array, pageDates = ''): typeof fetch {
   return (async (input: string | URL | Request) => {
     const url = input instanceof Request ? input.url : String(input);
     if (url.endsWith('releasable_airmen_download'))
-      return new Response('<a href="https://registry.faa.gov/CS102026.zip">CSV</a>');
+      return new Response(`${pageDates}<a href="https://registry.faa.gov/CS102026.zip">CSV</a>`);
     if (url === 'https://registry.faa.gov/CS102026.zip')
       return new Response(new Uint8Array(archive), {
         headers: { 'content-type': 'application/zip' },

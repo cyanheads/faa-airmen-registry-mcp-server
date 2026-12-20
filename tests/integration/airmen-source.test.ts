@@ -45,6 +45,32 @@ describe('FAA source acquisition', () => {
     });
   });
   it.each([
+    [
+      '<dd id="createDate"><p>October 1, 2026</p></dd><dd id="uploadDate"><p>October 2, 2026<br>&nbsp;</p></dd><dd id="nextUploadDate"><p>November 02, 2026<br>&nbsp;</p></dd>',
+      { fileCreationDate: '2026-10-01', uploadDate: '2026-10-02', nextUploadDate: '2026-11-02' },
+    ],
+    [
+      "<dd id='createDate'>February 29, 2025</dd><dd id='uploadDate'><p>pending</p></dd><dd id='nextUploadDate'>February 29, 2028</dd>",
+      { nextUploadDate: '2028-02-29' },
+    ],
+    [
+      '<dd id="uploadDate"><p><dd id="createDate">October 1, 2026</dd><dd id="nextUploadDate">May 1, 2027 revised</dd>',
+      { fileCreationDate: '2026-10-01' },
+    ],
+    ['<dd id="uploadDate">April 31, 2026</dd><dd id="nextUploadDate">Smarch 1, 2027</dd>', {}],
+  ] as const)('reads each FAA calendar field independently from %s', async (html, expected) => {
+    const fetcher = vi.fn(sourceFetch(zipSource(), html));
+    const result = await acquireSource(
+      join(directory, 'download.zip'),
+      fetcher,
+      clock,
+      new AbortController().signal,
+    );
+    const { archiveUrl, downloadedAt, sha256, snapshotMonth, ...dates } = result;
+    expect(dates).toStrictEqual(expected);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+  it.each([
     '<a href="https://outside.example/CS102026.zip">CSV</a>',
     '<a href="http://registry.faa.gov/CS102026.zip">CSV</a>',
     '<a href="https://registry.faa.gov/CS132026.zip">CSV</a>',
