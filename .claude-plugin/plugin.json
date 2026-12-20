@@ -17,6 +17,7 @@
       "command": "npx",
       "args": ["-y", "@cyanheads/faa-airmen-registry-mcp-server"],
       "env": {
+        "FAA_AIRMEN_CLAMP_LIMITS": "${user_config.clamp_limits}",
         "FAA_AIRMEN_MIRROR_DIR": "${user_config.mirror_dir}",
         "FAA_AIRMEN_INCLUDE_LOCATION": "${user_config.include_location}",
         "FAA_AIRMEN_REDACT_PII": "${user_config.redact_pii}",
@@ -26,6 +27,7 @@
     }
   },
   "userConfig": {
+    "clamp_limits": { "type": "boolean", "title": "Clamp page limits", "description": "Clamp limits above 500 and allow offsets above 10000. Turn off to reject both with invalid_filter.", "default": true },
     "mirror_dir": { "type": "string", "title": "Mirror directory", "description": "Persistent local mirror directory; use the same directory for the lifecycle CLI.", "default": "" },
     "include_location": { "type": "boolean", "title": "Include city and ZIP", "description": "Opt in to importing city and ZIP fields; displaying and filtering them also needs personal-data redaction off.", "default": false },
     "redact_pii": { "type": "boolean", "title": "Redact personal data", "description": "Serving-time personal-data redaction: name searches need first and last name, city and ZIP are hidden, and medical lookups are refused. Turn off only for a personal local install.", "default": true },

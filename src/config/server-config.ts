@@ -9,6 +9,10 @@ import { parseEnvConfig } from '@cyanheads/mcp-ts-core/config';
 import { configurationError } from '@cyanheads/mcp-ts-core/errors';
 
 const schema = z.object({
+  clampLimits: z
+    .stringbool({ truthy: ['true'], falsy: ['false'] })
+    .default(true)
+    .describe('Clamp oversized pages and allow offsets above 10000'),
   mirrorDir: z.string().optional().describe('Persistent operator-owned mirror directory'),
   refreshCron: z.string().trim().optional().describe('Optional HTTP snapshot refresh schedule'),
   includeLocation: z
@@ -32,6 +36,8 @@ const schema = z.object({
 
 /** Resolved configuration; no directories are created while parsing. */
 export interface ServerConfig {
+  /** Only false makes both paging bounds strict. */
+  clampLimits?: boolean;
   includeLocation: boolean;
   mirrorDir: string;
   /** Serving only: the mirror's import policy follows includeLocation alone. */
@@ -65,6 +71,7 @@ function defaultMirrorDir(): string {
 /** Resolve the platform data directory independently of the working directory. */
 export function getServerConfig(): ServerConfig {
   const config = parseEnvConfig(schema, {
+    clampLimits: 'FAA_AIRMEN_CLAMP_LIMITS',
     mirrorDir: 'FAA_AIRMEN_MIRROR_DIR',
     refreshCron: 'FAA_AIRMEN_REFRESH_CRON',
     includeLocation: 'FAA_AIRMEN_INCLUDE_LOCATION',

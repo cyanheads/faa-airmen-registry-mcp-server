@@ -73,9 +73,9 @@ export const searchInstructorsTool = tool('faa_airmen_search_instructors', {
     {
       reason: 'invalid_filter',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'Unknown rating code, invalid location, or malformed filter.',
+      when: 'Unknown rating code or slot level, invalid location, malformed filter, or invalid paging value.',
       recovery:
-        'Correct the filter the error names, taking ratingCodes from faa_airmen_list_reference topic ratings, then retry.',
+        'Correct the named filter using ratingCodes from faa_airmen_list_reference topic ratings. For paging errors, use limit 1–500 and offset 0 or nextOffset.',
       retryable: false,
       thrownBy: 'service',
     },

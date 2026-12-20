@@ -52,9 +52,9 @@ export const verifyRemotePilotTool = tool('faa_airmen_verify_remote_pilot', {
     {
       reason: 'invalid_filter',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'Invalid code, location, or filter combination after normalization.',
+      when: 'Invalid code, location, or filter combination after normalization, or invalid paging value.',
       recovery:
-        'Retry faa_airmen_verify_remote_pilot with a two-letter USPS state code and nameMatch words or exact (prefix only while personal-data redaction is off); omit blank optional filters, and use a limit of at least 1 and an offset of 0–10000.',
+        'Use a two-letter USPS state and nameMatch words or exact (prefix only with redaction off). Omit blank optional filters. For paging errors, use limit 1–500 and offset 0 or nextOffset.',
       retryable: false,
       thrownBy: 'service',
     },

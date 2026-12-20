@@ -17,6 +17,7 @@ describe('server configuration', () => {
   beforeEach(() => {
     for (const key of [
       'FAA_AIRMEN_MIRROR_DIR',
+      'FAA_AIRMEN_CLAMP_LIMITS',
       'FAA_AIRMEN_INCLUDE_LOCATION',
       'FAA_AIRMEN_STALE_AFTER_DAYS',
       'FAA_AIRMEN_REDACT_PII',
@@ -28,6 +29,7 @@ describe('server configuration', () => {
   it('defaults to private access and an absolute user data path', () => {
     const config = getServerConfig();
     expect(config.includeLocation).toBe(false);
+    expect(config.clampLimits).toBe(true);
     expect(config.redactPii).toBe(true);
     expect(config.staleAfterDays).toBe(45);
     expect(isAbsolute(config.mirrorDir)).toBe(true);
@@ -35,9 +37,11 @@ describe('server configuration', () => {
   });
   it.each(['true', 'false'])('parses explicit %s without JavaScript truthiness', (value) => {
     vi.stubEnv('FAA_AIRMEN_INCLUDE_LOCATION', value);
+    vi.stubEnv('FAA_AIRMEN_CLAMP_LIMITS', value);
     vi.stubEnv('FAA_AIRMEN_MIRROR_DIR', './synthetic-data');
     expect(getServerConfig()).toMatchObject({
       includeLocation: value === 'true',
+      clampLimits: value === 'true',
       mirrorDir: resolve('./synthetic-data'),
     });
   });
@@ -56,6 +60,10 @@ describe('server configuration', () => {
   it('passes the trimmed cron expression to HTTP setup', () => {
     vi.stubEnv('FAA_AIRMEN_REFRESH_CRON', ' 0 3 * * * ');
     expect(getServerConfig().refreshCron).toBe('0 3 * * *');
+  });
+  it.each(['1', 'yes', 'flase'])('rejects nonliteral paging switch %s', (value) => {
+    vi.stubEnv('FAA_AIRMEN_CLAMP_LIMITS', value);
+    expect(() => getServerConfig()).toThrow(/FAA_AIRMEN_CLAMP_LIMITS/);
   });
   it.each(['1', 'yes'])('rejects nonliteral privacy switch %s', (value) => {
     vi.stubEnv('FAA_AIRMEN_INCLUDE_LOCATION', value);

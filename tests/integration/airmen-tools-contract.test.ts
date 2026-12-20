@@ -6,8 +6,8 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AirmenRegistryService,
   initAirmenRegistryService,
@@ -20,6 +20,18 @@ import {
   zipSource,
 } from '../helpers/airmen-source.js';
 import { inputs, renderedResult, tools } from '../helpers/airmen-tools.js';
+
+const pagingEvent = vi.hoisted(() => vi.fn());
+vi.mock('@cyanheads/mcp-ts-core/utils', async (importOriginal) => {
+  const utils = await importOriginal<typeof import('@cyanheads/mcp-ts-core/utils')>();
+  return {
+    ...utils,
+    createCounter: (...args: Parameters<typeof utils.createCounter>) =>
+      args[0] === 'faa_airmen.paging.relaxations'
+        ? { add: pagingEvent }
+        : utils.createCounter(...args),
+  };
+});
 
 describe('FAA tool production contracts', () => {
   let directory: string;
@@ -505,8 +517,12 @@ describe('FAA tool production contracts', () => {
         'faa_airmen_verify_remote_pilot',
         'faa_airmen_search_instructors',
         'faa_airmen_list_reference',
-      ])
-        expect(properties[name]?.limit?.maximum ?? Number.MAX_SAFE_INTEGER).toBeGreaterThan(50);
+      ]) {
+        for (const key of ['limit', 'offset'])
+          expect(properties[name]?.[key]?.maximum ?? Number.MAX_SAFE_INTEGER).toBe(
+            Number.MAX_SAFE_INTEGER,
+          );
+      }
       for (const [index, definition] of tools.entries()) {
         const result = await request('tools/call', {
           name: definition.name,
@@ -792,7 +808,7 @@ describe('FAA tool production contracts', () => {
     expect(unknown.isError).toBe(true);
     expect(unknown.structuredContent).toMatchObject({ error: { code: -32602 } });
   });
-  it('preserves missing optional branches, empty/past-end paging, max page and static provenance null', async () => {
+  it('preserves missing optional branches, empty/past-end paging and static provenance null', async () => {
     await init().initialize();
     const cases = [
       [tools[0], { mode: 'name', lastName: 'ABSENT' }],
@@ -933,18 +949,132 @@ describe('FAA tool production contracts', () => {
       error: { data: { reason: 'mirror_unavailable', retryable: true } },
     });
   });
+  it('serves complete 500-entry pages and rejects strict overflows on all four tools', async () => {
+    const ids = Array.from({ length: 501 }, (_, i) => `A${1000001 + i}`);
+    const bytes = zipSource(
+      sourceFiles({
+        pilotBasic: ids.map((id) => basicRow(id)),
+        pilotCert: ids.map((id) =>
+          certificateRow(id, true, { 3: 'F', 6: 'C/ASEL', 115: `P/${id}` }),
+        ),
+        nonpilotBasic: ids.map((id) => basicRow(id)),
+        nonpilotCert: ids.map((id) => certificateRow(id, false, { 3: 'U', 4: '' })),
+      }),
+    );
+    const config = {
+      mirrorDir: directory,
+      includeLocation: false,
+      redactPii: true,
+      staleAfterDays: 45,
+    };
+    await initAirmenRegistryService(config, { fetch: sourceFetch(bytes) }).initialize();
+    const name = { firstName: 'SYNTHETIC', lastName: 'FIXTURE' };
+    for (const [tool, input] of [
+      [tools[0], { mode: 'name', ...name }],
+      [tools[3], name],
+      [tools[4], { mode: 'name', ...name }],
+      [tools[5], { topic: 'type_ratings' }],
+    ] as const) {
+      initAirmenRegistryService(config);
+      const first = await runToolContract(tool, input);
+      parity(first);
+      expect(first.structuredContent).toMatchObject({ returnedCount: 10, nextOffset: 10 });
+      for (const limit of [500, 800]) {
+        const result = await runToolContract(tool, { ...input, limit });
+        expect(result.structuredContent).toMatchObject({
+          totalCount: 501,
+          returnedCount: 500,
+          nextOffset: 500,
+          appliedFilters: { limit: 500 },
+        });
+        expect(noticeOf(result).includes('Requested limit 800 was reduced to 500.')).toBe(
+          limit === 800,
+        );
+      }
+      const past = await runToolContract(tool, { ...input, offset: 10001 });
+      parity(past);
+      expect(past.structuredContent).toMatchObject({
+        returnedCount: 0,
+        atPagingCap: false,
+        notice: expect.stringContaining('past the available results'),
+      });
+      initAirmenRegistryService({ ...config, clampLimits: false });
+      pagingEvent.mockClear();
+      const exact = await runToolContract(tool, { ...input, limit: 500 });
+      parity(exact);
+      expect(exact.structuredContent).toMatchObject({ returnedCount: 500, nextOffset: 500 });
+      for (const [field, value, bound] of [
+        ['limit', 501, '500'],
+        ['offset', 10001, '10000'],
+      ] as const) {
+        const rejected = await runToolContract(tool, { ...input, [field]: value });
+        expect(rejected.structuredContent).toMatchObject({
+          error: {
+            data: { reason: 'invalid_filter', recovery: { hint: expect.stringContaining(bound) } },
+          },
+        });
+        expect(JSON.stringify(rejected.content)).toContain(bound);
+      }
+      expect(pagingEvent).not.toHaveBeenCalled();
+    }
+  });
+  it('logs and counts only relaxed bounds without caller values, including static references', async () => {
+    const service = init();
+    await service.initialize();
+    const ctx = createMockContext();
+    const info = vi.spyOn(ctx.log, 'info');
+    pagingEvent.mockClear();
+    await service.listReference({ topic: 'ratings', limit: 500, offset: 10000 }, ctx);
+    expect(info).not.toHaveBeenCalled();
+    const relaxed = { limit: 800, offset: 10001 };
+    const page = await service.listReference({ topic: 'ratings', ...relaxed }, ctx);
+    expect(page.enrichment.provenance).toBeNull();
+    await service.verifyCertificates({ mode: 'id', uniqueId: 'A9999999', ...relaxed }, ctx);
+    const labels = ['faa_airmen_list_reference', 'faa_airmen_verify_certificate'].flatMap((tool) =>
+      ['limit_clamped', 'deep_offset'].map((rule) => ({ tool, rule })),
+    );
+    expect(pagingEvent.mock.calls).toEqual(labels.map((label) => [1, label]));
+    expect(info.mock.calls).toEqual(labels.map((label) => ['FAA paging bound relaxed', label]));
+    const strict = initAirmenRegistryService({ ...service.config, clampLimits: false });
+    for (const bounds of [{ limit: 501 }, { offset: 10001 }]) {
+      await expect(
+        strict.listReference({ topic: 'ratings', ...bounds }, ctx),
+      ).rejects.toMatchObject({ data: { reason: 'invalid_filter' } });
+    }
+    expect(info).toHaveBeenCalledTimes(4);
+    expect(pagingEvent).toHaveBeenCalledTimes(4);
+  });
+  it('renders punctuation-only field guidance on all three person searches', async () => {
+    await clean().initialize();
+    const name = { lastName: 'FIXTURE', firstName: '---' };
+    for (const [tool, input] of [
+      [tools[0], { mode: 'name', ...name }],
+      [tools[3], name],
+      [tools[4], { mode: 'name', ...name }],
+    ] as const) {
+      const result = await runToolContract(tool, input);
+      parity(result);
+      expect(result.structuredContent).toMatchObject({
+        totalCount: 0,
+        notice: expect.stringContaining('enter firstName as written in the FAA record'),
+      });
+    }
+  });
   it('rejects unknown keys, paging bounds and bad ID schemas before successful execution', async () => {
     init();
     for (const input of [
       { mode: 'name', lastName: 'FIXTURE', unexpected: 'x' },
       { mode: 'name', lastName: 'FIXTURE', limit: 0 },
-      { mode: 'name', lastName: 'FIXTURE', offset: 10001 },
+      ...[-1, 1.5, Number.MAX_SAFE_INTEGER + 1].flatMap((value) => [
+        { mode: 'name' as const, lastName: 'FIXTURE', offset: value },
+        { mode: 'name' as const, lastName: 'FIXTURE', limit: value },
+      ]),
     ] as const) {
       expect((await runToolContract(tools[0], input)).isError).toBe(true);
     }
-    // A limit above 50 passes the schema and reaches the (uninitialized) mirror.
+    // An oversized limit passes the schema and reaches the (uninitialized) mirror.
     expect(
-      (await runToolContract(tools[0], { mode: 'name', lastName: 'FIXTURE', limit: 51 }))
+      (await runToolContract(tools[0], { mode: 'name', lastName: 'FIXTURE', limit: 501 }))
         .structuredContent,
     ).toMatchObject({ error: { data: { reason: 'mirror_missing' } } });
     expect((await runToolContract(tools[1], { uniqueId: '123' })).isError).toBe(true);
@@ -956,7 +1086,7 @@ describe('FAA tool production contracts', () => {
     const reversed: string[] = ['Washington/F'],
       reversedInsta: string[] = ['INSTA/F'];
     const ratingCodes = [
-      'ratingCodes must be 1–11 codes, each 1–30 letters, digits, spaces, or hyphens, optionally after a one-letter level and a slash.',
+      'ratingCodes must be 1–11 codes, each 1–30 letters, digits, spaces, or hyphens, optionally prefixed by a level (A, C, P, V, T, S, U, W, F, G, E, H, X, M, R, I, L, D, N, J or a letter observed for that rating) and a slash.',
       'Call faa_airmen_list_reference with topic ratings and send listed codes, bare or as level/code such as F/INSTA.',
     ] as const;
     const state = [
@@ -1007,7 +1137,7 @@ describe('FAA tool production contracts', () => {
         { mode: 'name', lastName: 'PRIVATE INPUT', typeRatings: designators },
         'invalid_filter',
         [
-          'typeRatings must be 1–11 designators, each 1–30 letters, digits, spaces, or hyphens, optionally after a one-letter level and a slash.',
+          'typeRatings must be 1–11 designators, each 1–30 letters, digits, spaces, or hyphens, optionally prefixed by a level (A, C, P, V, T, S or a letter observed for that designator) and a slash.',
           'Call faa_airmen_list_reference with topic type_ratings and send listed designators, bare or as level/designator such as A/B-737.',
         ],
       ],
@@ -1197,24 +1327,24 @@ describe('FAA tool production contracts', () => {
       expect(schema.safeParse(value).success).toBe(false);
     });
   });
-  it('clamps a limit above 50 on both surfaces and accepts descriptions and level/code ratings', async () => {
+  it('clamps a limit above 500 on both surfaces and accepts descriptions and level/code ratings', async () => {
     await clean().initialize();
-    const clamped = 'A limit above 50 returns at most 50.';
+    const clamped = 'Requested limit 1000 was reduced to 500.';
     const people = await runToolContract(tools[0], {
       mode: 'name',
       lastName: 'FIXTURE',
-      limit: 100,
+      limit: 1000,
     });
     expect(noticeOf(people)).toBe(`${limits} ${locationOff} ${clamped}`);
     expect(people.structuredContent).toMatchObject({
       totalCount: 2,
       returnedCount: 2,
-      appliedFilters: { limit: 50 },
+      appliedFilters: { limit: 500 },
     });
     const reference = await runToolContract(tools[5], { topic: 'ratings', limit: 1000 });
     expect(noticeOf(reference)).toBe(clamped);
     expect(reference.structuredContent).toMatchObject({
-      appliedFilters: { topic: 'ratings', limit: 50, offset: 0 },
+      appliedFilters: { topic: 'ratings', limit: 500, offset: 0 },
     });
     const remote = await runToolContract(tools[0], {
       mode: 'id',
@@ -1282,18 +1412,39 @@ describe('FAA tool production contracts', () => {
       lastName: 'FIXTURE',
       typeRatings: ['SYNTH-1'],
       offset: 1,
-      limit: 100,
+      limit: 1000,
     });
     expect(noticeOf(past)).toBe(
-      `${limits} ${locationOff} This page is past the available results; repeat the same tool with offset 0. A limit above 50 returns at most 50.`,
+      `${limits} ${locationOff} This page is past the available results; repeat the same tool with offset 0. Requested limit 1000 was reduced to 500.`,
     );
     expect(past.structuredContent).toMatchObject({
       totalCount: 1,
       returnedCount: 0,
       nextOffset: null,
-      appliedFilters: { limit: 50, typeRatings: ['SYNTH-1'] },
+      appliedFilters: { limit: 500, typeRatings: ['SYNTH-1'] },
     });
-    const eleven = [...'ABCDEFGHIJK'].map((level) => `${level}/SYNTH-1`);
+    const invalidLevels = [...'ABCDEFGHIJK'].map((level) => `${level}/SYNTH-1`);
+    const invalid = await runToolContract(tools[0], {
+      mode: 'name',
+      lastName: 'FIXTURE',
+      typeRatings: invalidLevels,
+    });
+    expect(invalid.structuredContent).toMatchObject({
+      error: { data: { reason: 'invalid_filter' } },
+    });
+  });
+  it('accepts eleven distinct documented level filters and rejects a twelfth', async () => {
+    const files = sourceFiles({
+      pilotCert: [certificateRow(undefined, true, { 17: 'P/SYNTH-1', 18: 'P/SYNTH-2' })],
+    });
+    await initAirmenRegistryService(
+      { mirrorDir: directory, includeLocation: false, staleAfterDays: 45, redactPii: false },
+      { fetch: sourceFetch(zipSource(files)) },
+    ).initialize();
+    const eleven = [
+      ...[...'ACPVTS'].map((level) => `${level}/SYNTH-1`),
+      ...[...'ACPVT'].map((level) => `${level}/SYNTH-2`),
+    ];
     expect(
       (await runToolContract(tools[0], { mode: 'name', lastName: 'FIXTURE', typeRatings: eleven }))
         .structuredContent,
@@ -1434,6 +1585,37 @@ describe('FAA tool production contracts', () => {
       parity(result);
       expect(domainBytes(result)).toBe(JSON.stringify(domain));
     }
+  });
+  it('exposes FAA calendar dates only in full mirror_status without changing source age', async () => {
+    const dates =
+      '<dd id="uploadDate">October 2, 2026</dd><dd id="createDate">October 1, 2026</dd><dd id="nextUploadDate">November 2, 2026</dd>';
+    const service = initAirmenRegistryService(
+      { mirrorDir: directory, includeLocation: false, staleAfterDays: 45, redactPii: true },
+      { fetch: sourceFetch(zipSource(), dates), clock: () => new Date('2026-11-03T00:00:00Z') },
+    );
+    await service.initialize();
+    const status = await runToolContract(tools[5], { topic: 'mirror_status' });
+    parity(status);
+    const age = {
+      snapshotMonth: '2026-10',
+      ageBasis: 'snapshot_month_start',
+      ageDays: 33,
+      stale: false,
+    };
+    expect(status.structuredContent).toMatchObject({
+      mirrorStatus: {
+        provenance: {
+          ...age,
+          uploadDate: '2026-10-02',
+          fileCreationDate: '2026-10-01',
+          nextUploadDate: '2026-11-02',
+        },
+      },
+      provenance: age,
+    });
+    expect(status.structuredContent).not.toHaveProperty('mirrorStatus.provenance.publishedAt');
+    for (const key of ['uploadDate', 'fileCreationDate', 'nextUploadDate'])
+      expect(status.structuredContent).not.toHaveProperty(`provenance.${key}`);
   });
   it('keeps the full mirror_status record and the past-end, found:false and empty-filter notices', async () => {
     const service = clean();

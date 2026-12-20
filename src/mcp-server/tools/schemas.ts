@@ -115,6 +115,10 @@ const provenanceSchema = z
       })
       .describe('Aggregate snapshot row counts.'),
     downloadedAt: z.string().describe('Archive download timestamp.'),
+    fileCreationDate: z.iso
+      .date()
+      .optional()
+      .describe('Date the FAA created the files (YYYY-MM-DD).'),
     fileCounts: z
       .record(z.string(), z.number().int())
       .describe('Source member filenames mapped to imported row counts.'),
@@ -125,6 +129,10 @@ const provenanceSchema = z
       .describe(
         'Generation import policy: city and ZIP kept at import, not what this response returns.',
       ),
+    nextUploadDate: z.iso
+      .date()
+      .optional()
+      .describe('Next FAA upload scheduled at acquisition (YYYY-MM-DD).'),
     publishedAt: z
       .string()
       .optional()
@@ -137,6 +145,7 @@ const provenanceSchema = z
       .describe('Advertised publication month in YYYY-MM format, not an exact effective date.'),
     sourceName: z.string().describe('Official dataset name.'),
     sourcePageUrl: z.string().describe('Official FAA dataset documentation URL.'),
+    uploadDate: z.iso.date().optional().describe('Date the FAA uploaded the archive (YYYY-MM-DD).'),
     warnings: z
       .object({
         unknownCodes: z.number().int().describe('Count of retained unknown source codes.'),
@@ -199,7 +208,7 @@ export const listEnrichment = {
   notice: z
     .string()
     .describe(
-      'Snapshot limitations, absence guidance, source-quality notices for the returned records, paging notices for a clamped limit or the offset cap, and operational notices; may be empty.',
+      'Snapshot limitations, absence guidance, source-quality notices for the returned records, requested and applied limits when clamped, strict offset cap guidance, and operational notices. May be empty.',
     ),
   totalCount: z.number().int().describe('Total matches after filtering, before paging.'),
   returnedCount: z
@@ -208,7 +217,7 @@ export const listEnrichment = {
     .describe(
       'Complete people or reference entries returned on this page. Fewer than the effective limit means the results ended.',
     ),
-  hasMore: z.boolean().describe('Whether another page is reachable within the offset cap.'),
+  hasMore: z.boolean().describe('True when another page is reachable via nextOffset.'),
   nextOffset: z
     .number()
     .int()
@@ -216,7 +225,9 @@ export const listEnrichment = {
     .describe('Next reachable offset, or null when no next page is available.'),
   atPagingCap: z
     .boolean()
-    .describe('Matches remain but the next offset exceeds 10000; narrow the filters.'),
+    .describe(
+      'False by default. In strict mode, true when matches remain beyond the 10000 offset cap. Narrow the filters to reach them.',
+    ),
 };
 /** Names remain raw until service normalization; blank optional strings are unset. */
 export const nameInput = {
@@ -283,7 +294,7 @@ export const identityInput = {
 export const ratingCode = z
   .string()
   .describe(
-    'FAA rating code from faa_airmen_list_reference topic ratings or observed in the snapshot, such as INSTA, matching any source level; level/code such as F/INSTA matches that level only. The code is 1–30 letters, digits, spaces, or hyphens and the level one letter; trimmed and uppercased.',
+    'FAA rating code from faa_airmen_list_reference topic ratings or observed in the snapshot, such as INSTA, matching any source level; level/code such as F/INSTA matches that level only. The code is 1–30 letters, digits, spaces, or hyphens and the level one pilot or rigger level letter, certificate type letter, or letter observed for that rating. Trimmed and uppercased.',
   );
 /** Shared inputs for filters that must hold on one certificate. */
 export const credentialInput = {
@@ -312,7 +323,7 @@ export const credentialInput = {
       z
         .string()
         .describe(
-          'Aircraft type designator from faa_airmen_list_reference topic type_ratings, such as B-737. Use level/designator such as A/B-737 to match one slot level, which can differ from certificateLevel. The designator is 1–30 letters, digits, spaces, or hyphens and the level one letter. Trimmed and uppercased. An exact designator takes priority, then hyphens and spaces are ignored if that identifies one code.',
+          'Aircraft type designator from faa_airmen_list_reference topic type_ratings, such as B-737. Use level/designator such as A/B-737 to match one slot level, which can differ from certificateLevel. The designator is 1–30 letters, digits, spaces, or hyphens and the level one pilot level letter or a letter observed for that designator. Trimmed and uppercased. An exact designator takes priority, then hyphens and spaces are ignored if that identifies one code.',
         ),
     )
     .min(1)
@@ -330,16 +341,15 @@ export const pagingInput = {
     .min(1)
     .default(10)
     .describe(
-      'Maximum complete people or reference entries per page; default 10, maximum 50. A larger limit returns at most 50, with a notice.',
+      'Complete people or reference entries per page, default 10. Values above 500 are reduced to 500 with a notice or rejected in strict mode.',
     ),
   offset: z
     .number()
     .int()
     .min(0)
-    .max(10000)
     .default(0)
     .describe(
-      'Zero-based offset; default 0, maximum 10000. Follow nextOffset or narrow filters at the cap.',
+      'Zero-based offset, default 0. Follow nextOffset. Restart at offset 0 if provenance.generationId changes. Strict mode caps offset at 10000.',
     ),
 };
 /** ID-only lookup input shared by ratings and medical tools. */

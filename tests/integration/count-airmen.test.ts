@@ -3,6 +3,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { countAirmenTool } from '../../src/mcp-server/tools/definitions/count-airmen.tool.js';
 import { initAirmenRegistryService } from '../../src/services/airmen/airmen-registry-service.js';
@@ -29,16 +30,21 @@ const ids = [
 const archive = zipSource(
   sourceFiles({
     pilotBasic: [
-      basicRow(ids[0], { 6: 'FL', 9: 'SO' }),
-      basicRow(ids[1], { 6: 'FL', 9: 'SO' }),
-      basicRow(ids[2], { 6: 'WA', 8: 'AUSTRALIA', 9: 'FS' }),
-      basicRow(ids[3], { 6: '', 8: 'CANADA', 9: 'FS' }),
+      basicRow(ids[0], { 6: 'FL', 9: 'SO', 10: '3', 11: '122025', 13: '20261201' }),
+      basicRow(ids[0], { 6: 'FL', 9: 'SO', 10: '2', 12: '112026' }),
+      basicRow(ids[1], { 6: 'FL', 9: 'SO', 10: '3', 11: '122025', 13: '20261201' }),
+      basicRow(ids[2], { 6: 'WA', 8: 'AUSTRALIA', 9: 'FS', 10: 'Q' }),
+      basicRow(ids[3], { 6: '', 8: 'CANADA', 9: 'FS', 14: 'NOTADATE' }),
       basicRow(ids[4], { 6: 'AA', 9: 'FS' }),
       basicRow(ids[5], { 6: 'FM', 9: '' }),
       basicRow(ids[6], { 6: 'GU', 9: 'WP' }),
       basicRow(ids[7], { 6: 'ZZ', 9: 'SO' }),
     ],
-    nonpilotBasic: [basicRow(ids[0], { 6: 'WA', 9: 'NM' })],
+    nonpilotBasic: [
+      basicRow(ids[0], { 6: 'WA', 9: 'NM', 10: '1', 11: '072025' }),
+      basicRow(ids[1], { 10: '1', 14: '20260601' }),
+      basicRow(ids[1], { 10: '3', 11: '122025', 13: '20261201' }),
+    ],
     pilotCert: [
       certificateRow(ids[0], true, { 4: 'A', 6: 'A/AMEL', 17: 'C/B-737' }),
       certificateRow(ids[0], true, { 4: 'A', 6: 'A/AMEL', 17: 'C/B-737', 18: 'A/B-777' }),
@@ -65,11 +71,12 @@ describe('faa_airmen_count_airmen', () => {
   async function success(input: CountInput) {
     const result = await runToolContract(countAirmenTool, input);
     expect(result.isError).not.toBe(true);
-    expect(renderedResult(result.content)).toEqual(result.structuredContent);
+    const rendered = renderedResult(result.content);
+    expect(rendered).toEqual(result.structuredContent);
     expect(JSON.stringify(result)).not.toMatch(
       /A100000[1-8]|SYNTHETIC|PRIVATE STREET|PRIVATE UNIT|TEST CITY|99999/,
     );
-    return result.structuredContent;
+    return rendered;
   }
 
   it.each([true, false])(
@@ -77,6 +84,8 @@ describe('faa_airmen_count_airmen', () => {
     async (redactPii) => {
       await init(redactPii).initialize();
       const state = await success({ groupBy: 'state' });
+      expect(state).not.toHaveProperty('medicalBreakdown');
+      expect(await success({ groupBy: 'state', includeMedicalBreakdown: false })).toEqual(state);
       expect(state).toMatchObject({
         groupBy: 'state',
         groups: [
@@ -118,6 +127,83 @@ describe('faa_airmen_count_airmen', () => {
     },
   );
 
+  it.each(['legacy', 'current'])(
+    'reconciles one intact medical record per person on %s snapshots',
+    async (layout) => {
+      const { provenance } = await init(false).initialize();
+      if (!provenance) throw new Error('Missing fixture provenance');
+      if (layout === 'legacy') {
+        const db = new Database(join(directory, provenance.generationId, 'mirror.sqlite'));
+        try {
+          db.exec(`UPDATE snapshot_metadata SET metadata=json_set(metadata,'$.schemaVersion',1);
+          UPDATE schema_version SET version=1;`);
+        } finally {
+          db.close();
+        }
+      }
+      const blank = {
+        medicalDate: false,
+        medicalExpireDate: false,
+        basicMedCourseDate: false,
+        basicMedCmecDate: false,
+      };
+      const disclaimer =
+        'FAA medical fields are informational and are not authoritative evidence of medical certification, fitness, or eligibility to operate.';
+      for (const groupBy of ['state', 'region'] as const) {
+        const state = groupBy === 'state';
+        const input = { groupBy, includeMedicalBreakdown: true };
+        const result = await success(input);
+        expect(result).toMatchObject({
+          ...(await success({ groupBy })),
+          notice: expect.stringContaining(disclaimer),
+        });
+        expect(JSON.stringify(result)).not.toMatch(
+          /122025|112026|072025|20261201|20260601|NOTADATE/,
+        );
+        const code = state ? 'FL' : 'SO';
+        const second = {
+          ...blank,
+          code,
+          count: 1,
+          medicalClass: { code: '2', description: 'Second' },
+          medicalExpireDate: true,
+        };
+        const third = {
+          ...blank,
+          code,
+          count: 1,
+          medicalClass: { code: '3', description: 'Third' },
+          medicalDate: true,
+          basicMedCourseDate: true,
+        };
+        const foreign = [
+          { ...blank, code: state ? null : 'FS', count: 1, basicMedCmecDate: true },
+          { ...blank, code: state ? null : 'FS', count: 1, medicalClass: { code: 'Q' } },
+        ];
+        const empty = (value: string | null) => ({ ...blank, code: value, count: 1 });
+        expect(result).toHaveProperty(
+          'medicalBreakdown',
+          state
+            ? [empty(null), ...foreign, empty('AA'), second, third, empty('FM'), empty('GU')]
+            : [empty(null), empty('FS'), ...foreign, empty('SO'), second, third, empty('WP')],
+        );
+        expect(
+          await success({
+            ...input,
+            certificateType: 'P',
+            certificateLevel: 'A',
+            typeRatings: ['C/B737'],
+          }),
+        ).toMatchObject({ medicalBreakdown: [second], totalCount: 1 });
+        expect(await success({ ...input, state: 'WA' })).toMatchObject({
+          medicalBreakdown: [],
+          totalCount: 0,
+          notice: expect.stringContaining(disclaimer),
+        });
+      }
+    },
+  );
+
   it('counts one person for multiple qualifying certificates and keeps linked credentials together', async () => {
     await init().initialize();
     const filter = {
@@ -156,10 +242,31 @@ describe('faa_airmen_count_airmen', () => {
       expect(result.isError).toBe(true);
       expect(wire).toContain(reason);
       expect(wire).toContain(hint);
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason, recovery: { hint: expect.stringContaining(hint) } } },
+      });
+      expect(JSON.stringify(result.content)).toContain(hint);
       expect(wire).not.toContain('PRIVATE_REJECTION_SENTINEL');
     };
     await expectError(call({ groupBy: 'state' }), 'mirror_missing', 'topic mirror_status');
+    await expectError(
+      call({ groupBy: 'state', includeMedicalBreakdown: true }),
+      'pii_redacted',
+      'omit includeMedicalBreakdown',
+    );
+    await expectError(
+      call({ groupBy: 'city', includeMedicalBreakdown: true }),
+      'invalid_arguments',
+      'groupBy',
+    );
+    await expectError(
+      call({ groupBy: 'state', state: 'ZZ', includeMedicalBreakdown: true }),
+      'pii_redacted',
+      'omit includeMedicalBreakdown',
+    );
     await registry.initialize();
+    for (const filter of [{ ratingCodes: ['Z/INSTA'] }, { typeRatings: ['Z/B-737'] }])
+      await expectError(call({ groupBy: 'state', ...filter }), 'invalid_filter', 'bare');
     await expectError(
       call({ groupBy: 'state', ratingCodes: ['PRIVATE-REJECTION-SENTINEL'] }),
       'invalid_filter',

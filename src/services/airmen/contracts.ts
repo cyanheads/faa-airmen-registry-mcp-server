@@ -92,11 +92,23 @@ export interface VerifyInput extends IdentityInput, Paging, CredentialInput {}
 /** Group the releasable population by either primary BASIC geography axis. */
 export interface CountInput extends CredentialInput {
   groupBy: 'state' | 'region';
+  includeMedicalBreakdown?: boolean;
   state?: string;
+}
+/** Presence flags for one stored record per airman, without date values. */
+export interface MedicalCohort {
+  basicMedCmecDate: boolean;
+  basicMedCourseDate: boolean;
+  code: string | null;
+  count: number;
+  medicalClass?: Code;
+  medicalDate: boolean;
+  medicalExpireDate: boolean;
 }
 /** Counts describe distinct Unique IDs, each contributing to exactly one bucket. */
 export type CountData = {
   groups: { code: string; count: number }[];
+  medicalBreakdown?: MedicalCohort[];
   totalCount: number;
 } & ({ groupBy: 'state'; noState: number } | { groupBy: 'region'; noRegion: number });
 /** Instructor search requires a name, location, or rating constraint. */

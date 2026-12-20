@@ -3,7 +3,7 @@
  * @module services/airmen/credential-filters
  */
 import { validationError } from '@cyanheads/mcp-ts-core/errors';
-import { instructorAlternatives, isDocumentedCode } from './reference.js';
+import { instructorAlternatives, isDocumentedCode, slotLevels } from './reference.js';
 import type { SnapshotDatabase } from './types.js';
 
 /** A bare code matches any slot level. A qualified code matches only its slot level. */
@@ -41,6 +41,25 @@ function reject(message: string, hint: string): never {
 
 const designatorRoute =
   'Call faa_airmen_list_reference with topic type_ratings and send a listed designator, bare or as level/designator.';
+
+function checkSlot(
+  db: SnapshotDatabase,
+  field: keyof typeof slotLevels,
+  { code, level }: CodeFilter,
+) {
+  const documented = slotLevels[field];
+  if (!level || documented.has(level)) return;
+  const kind = field === 'ratingCodes' ? 'rating' : 'type_rating';
+  if (
+    !db
+      .prepare('SELECT 1 FROM ratings WHERE kind=? AND code=? AND level_code=? LIMIT 1')
+      .get(kind, code, level)
+  )
+    reject(
+      `The ${field} level is neither documented nor observed for this code.`,
+      `Retry ${field} with the bare code to match any level, or use a documented level: ${[...documented].join(', ')}.`,
+    );
+}
 
 /** Resolve semantic vocabulary on the same database lease that runs the search. */
 export function resolveCredentials(
@@ -82,6 +101,7 @@ export function resolveCredentials(
       );
     }
   }
+  for (const rating of ratings) checkSlot(db, 'ratingCodes', rating);
   if (!typeRatings.length) return credentials;
 
   const exact = db.prepare("SELECT 1 FROM ratings WHERE kind='type_rating' AND code=? LIMIT 1");
@@ -108,6 +128,7 @@ export function resolveCredentials(
       code = match.code;
     }
     const canonical = { ...filter, code };
+    checkSlot(db, 'typeRatings', canonical);
     resolved.set(codeLabel(canonical), canonical);
   }
   return { ...credentials, typeRatings: [...resolved.values()] };

@@ -19,6 +19,7 @@
       "command": "node",
       "args": ["${__dirname}/dist/index.js"],
       "env": {
+        "FAA_AIRMEN_CLAMP_LIMITS": "${user_config.clamp_limits}",
         "FAA_AIRMEN_MIRROR_DIR": "${user_config.mirror_dir}",
         "FAA_AIRMEN_INCLUDE_LOCATION": "${user_config.include_location}",
         "FAA_AIRMEN_REDACT_PII": "${user_config.redact_pii}",
@@ -35,6 +36,12 @@
   "tools_generated": true,
   "prompts_generated": true,
   "user_config": {
+    "clamp_limits": {
+      "type": "boolean",
+      "title": "Clamp page limits",
+      "description": "Clamp limits above 500 and allow offsets above 10000. Turn off to reject both with invalid_filter.",
+      "default": true
+    },
     "mirror_dir": {
       "type": "string",
       "title": "Mirror directory",

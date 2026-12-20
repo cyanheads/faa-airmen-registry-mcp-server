@@ -18,7 +18,6 @@ const part107 = [
   'https://www.ecfr.gov/current/title-14/chapter-I/subchapter-F/part-107/subpart-B/section-107.12',
   'https://www.ecfr.gov/current/title-14/chapter-I/subchapter-F/part-107/subpart-A/section-107.3',
 ];
-const sourceUrls = [FAA_SOURCE_URL];
 const revisionDate = '2026-10-20';
 const revision = `FAA HelpComm, January 2020; packaged reference revision ${revisionDate}.`;
 const packaged = `Packaged reference revision ${revisionDate}.`;
@@ -41,7 +40,7 @@ const types: Record<string, string> = {
   N: 'Flight navigator',
   J: 'Flight navigator (Special Purpose–Lessee)',
 };
-const levels: Record<string, Record<string, string>> = {
+const levels = {
   P: {
     A: 'Airline transport pilot',
     C: 'Commercial pilot',
@@ -51,6 +50,11 @@ const levels: Record<string, Record<string, string>> = {
     S: 'Student pilot',
   },
   W: { U: 'Master parachute rigger', W: 'Senior parachute rigger' },
+};
+/** Slot levels are independent of the certificate enclosing the rating. */
+export const slotLevels = {
+  ratingCodes: new Set([...Object.values(levels).flatMap(Object.keys), ...Object.keys(types)]),
+  typeRatings: new Set(Object.keys(levels.P)),
 };
 const ratings: Record<string, string> = {
   ADV: 'ADVANCED',
@@ -244,7 +248,7 @@ export function obsoleteRating(code: string): { obsolete?: boolean } {
 }
 /** How identifier lookups narrow while serving-time personal-data redaction is on. */
 const redactedIdentifiers =
-  'Personal-data redaction is on: name searches require both lastName and firstName, or a Unique ID; nameMatch prefix and city or ZIP filters are rejected, city and ZIP are withheld, and faa_airmen_check_medical_status is unavailable. The operator turns it off with FAA_AIRMEN_REDACT_PII=false.';
+  'Personal-data redaction is on: name searches require both lastName and firstName, or a Unique ID; nameMatch prefix and city or ZIP filters are rejected, city and ZIP are withheld, and both faa_airmen_check_medical_status and includeMedicalBreakdown=true on faa_airmen_count_airmen are unavailable. The operator turns it off with FAA_AIRMEN_REDACT_PII=false.';
 /** Read packaged references without opening or initializing a mirror; `redacted` adds the redaction rule to identifiers. */
 export function staticReference(topic: ReferenceTopic, redacted = false): ReferenceEntry[] {
   if (topic === 'certificate_types')
@@ -255,7 +259,7 @@ export function staticReference(topic: ReferenceTopic, redacted = false): Refere
         code === 'F'
           ? `${revision} CFI certificates no longer expire under the December 2, 2024 rule; recent-experience requirements remain separate. Legacy expiry fields do not establish currency.`
           : revision,
-      sourceUrls: code === 'F' ? [...sourceUrls, iacra] : sourceUrls,
+      sourceUrls: code === 'F' ? [FAA_SOURCE_URL, iacra] : [FAA_SOURCE_URL],
     }));
   if (topic === 'certificate_levels')
     return Object.entries(levels).flatMap(([certificateType, values]) =>
@@ -264,22 +268,26 @@ export function staticReference(topic: ReferenceTopic, redacted = false): Refere
         description,
         certificateType,
         guidance: revision,
-        sourceUrls,
+        sourceUrls: [FAA_SOURCE_URL],
       })),
     );
   if (topic === 'ratings')
-    return Object.entries(ratings).map(([code, description]) => ({
-      code,
-      description,
-      ...obsoleteRating(code),
-      ...(ownValue(ratingGuidance, code) ?? { guidance: revision, sourceUrls }),
-    }));
+    return Object.entries(ratings).map(([code, description]) => {
+      const detail = ownValue(ratingGuidance, code);
+      return {
+        code,
+        description,
+        ...obsoleteRating(code),
+        guidance: detail?.guidance ?? revision,
+        sourceUrls: detail ? [...detail.sourceUrls] : [FAA_SOURCE_URL],
+      };
+    });
   if (topic === 'identifiers')
     return [
       {
         code: 'identifiers',
         guidance: `${revision} Unique IDs are opaque A or C plus seven digits, preserving leading zeros; they are not certificate numbers. Resolve names with faa_airmen_verify_certificate mode name; collisions remain separate people. FIRST NAME includes middle names and LAST NAME may include suffixes. Name searches ignore periods and apostrophes, preserve hyphens and accents, and return the source spelling. The default words mode matches whole leading words, so JOHN finds JOHN ROBERT and SMITH finds SMITH JR. Only a space separates words. nameMatch exact compares the whole field; prefix matches from its beginning, mid-word included. Address-withheld airmen are omitted, so absence does not establish lack of certification. City and ZIP require operator opt-in. Five digits match a ZIP with or without an extension, while ZIP+4 matches the exact extension with or without a hyphen. Street addresses are never stored. Initialize offline data with faa-airmen-registry-mirror init and replace it with faa-airmen-registry-mirror refresh.${redacted ? ` ${redactedIdentifiers}` : ''}`,
-        sourceUrls,
+        sourceUrls: [FAA_SOURCE_URL],
       },
     ];
   if (topic === 'medical_guidance')

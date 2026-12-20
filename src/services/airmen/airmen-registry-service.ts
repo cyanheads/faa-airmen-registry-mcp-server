@@ -10,6 +10,7 @@ import {
   serviceUnavailable,
   validationError,
 } from '@cyanheads/mcp-ts-core/errors';
+import { createCounter } from '@cyanheads/mcp-ts-core/utils';
 import type { ServerConfig } from '../../config/server-config.js';
 import { AirmenMirror, type MirrorDependencies } from './airmen-mirror.js';
 import {
@@ -27,6 +28,7 @@ import {
   type InstructorInput,
   type InstructorMatch,
   type ListEnrichment,
+  type MedicalCohort,
   type MedicalData,
   type MedicalRecord,
   NAME_MATCHES,
@@ -71,6 +73,7 @@ import {
   NON_STATE_CODES,
   obsoleteRating,
   STATE_CODES,
+  slotLevels,
   staticReference,
   UNIQUE_ID_SOURCE,
 } from './reference.js';
@@ -93,8 +96,13 @@ const identityFilters = ['lastName', 'firstName', 'state', 'city', 'zipCode'] as
 const nameKeys = [...identityFilters, 'nameMatch'];
 const identityKeys = ['mode', 'uniqueId', ...nameKeys];
 const pageKeys = ['limit', 'offset'];
-const maxLimit = 50;
-const limitClamped = `A limit above ${maxLimit} returns at most ${maxLimit}.`;
+const maxLimit = 500;
+const strictMaxOffset = 10000;
+const pagingRelaxations = createCounter(
+  'faa_airmen.paging.relaxations',
+  'Applied paging relaxations by tool and rule',
+  '{events}',
+);
 /** A rating code or type-rating designator. */
 const codePart = /^[A-Z0-9 -]{1,30}$/;
 /** One uppercase letter: a certificate type, a certificate level, or the level before a filter's slash. */
@@ -170,14 +178,12 @@ const fieldRules = {
   },
   ratingCodes: {
     reason: 'invalid_filter',
-    expected:
-      '1–11 codes, each 1–30 letters, digits, spaces, or hyphens, optionally after a one-letter level and a slash',
+    expected: `1–11 codes, each 1–30 letters, digits, spaces, or hyphens, optionally prefixed by a level (${[...slotLevels.ratingCodes].join(', ')} or a letter observed for that rating) and a slash`,
     hint: 'Call faa_airmen_list_reference with topic ratings and send listed codes, bare or as level/code such as F/INSTA.',
   },
   typeRatings: {
     reason: 'invalid_filter',
-    expected:
-      '1–11 designators, each 1–30 letters, digits, spaces, or hyphens, optionally after a one-letter level and a slash',
+    expected: `1–11 designators, each 1–30 letters, digits, spaces, or hyphens, optionally prefixed by a level (${[...slotLevels.typeRatings].join(', ')} or a letter observed for that designator) and a slash`,
     hint: 'Call faa_airmen_list_reference with topic type_ratings and send listed designators, bare or as level/designator such as A/B-737.',
   },
   instructorType: {
@@ -188,12 +194,12 @@ const fieldRules = {
   limit: {
     reason: 'invalid_filter',
     expected: 'a whole number of at least 1',
-    hint: `Send limit from 1 to ${maxLimit}; a larger limit returns at most ${maxLimit}.`,
+    hint: `Send a whole number from 1 to ${maxLimit} for limit.`,
   },
   offset: {
     reason: 'invalid_filter',
-    expected: 'a whole number from 0 to 10000',
-    hint: 'Follow nextOffset, or narrow the filters to reach results beyond offset 10000.',
+    expected: 'a nonnegative safe integer',
+    hint: 'Start at offset 0 or follow nextOffset.',
   },
   topic: {
     reason: 'invalid_filter',
@@ -257,13 +263,22 @@ function id(value: string | undefined) {
   if (!normalized || !UNIQUE_ID.test(normalized)) invalid('uniqueId');
   return normalized;
 }
-/** A limit above the maximum clamps (the caller is told); anything else out of range fails. */
-function paging(input: Paging, serving?: Serving): { page: Required<Paging>; clamped: boolean } {
+/** Only effective values reach SQL and appliedFilters. */
+function paging(input: Paging, config: ServerConfig, serving?: Serving) {
   const limit = input.limit ?? 10,
     offset = input.offset ?? 0;
-  if (!Number.isInteger(limit) || limit < 1) invalid('limit', serving);
-  if (!Number.isInteger(offset) || offset < 0 || offset > 10000) invalid('offset', serving);
-  return { page: { limit: Math.min(limit, maxLimit), offset }, clamped: limit > maxLimit };
+  const strict = config.clampLimits === false;
+  if (!Number.isSafeInteger(limit) || limit < 1) invalid('limit', serving);
+  if (!Number.isSafeInteger(offset) || offset < 0) invalid('offset', serving);
+  if (strict && limit > maxLimit) invalid('limit', serving, `at most ${maxLimit}`);
+  if (strict && offset > strictMaxOffset)
+    fail(
+      'invalid_filter',
+      `offset must be at most ${strictMaxOffset}.`,
+      `Follow nextOffset, or narrow the filters to reach results beyond offset ${strictMaxOffset}.`,
+      serving,
+    );
+  return { values: { limit: Math.min(limit, maxLimit), offset }, requestedLimit: limit, strict };
 }
 /** What responses show: city and ZIP only with location access on and redaction off. */
 interface Serving {
@@ -737,6 +752,8 @@ export interface SentFilters {
   identity: readonly string[];
   /** Instructor searches only: the certificate types searched. */
   instructorType?: InstructorType;
+  /** Fields whose search key contains no letters or digits. */
+  punctuationOnly: readonly ('lastName' | 'firstName' | 'city')[];
   /** Rating codes sent, without their levels. */
   ratingCodes: readonly string[];
   /** Sent filters a retry must keep; a stricter serving mode adds to this set. */
@@ -837,6 +854,10 @@ export function zeroResultNotice(sent: SentFilters): string {
       ...routes,
     );
   else {
+    if (sent.punctuationOnly.length)
+      parts.push(
+        `The selected search treats remaining punctuation literally, so enter ${joined(sent.punctuationOnly, 'and')} as written in the FAA record (no letters or digits remain after normalization).`,
+      );
     const counted = sent.withoutCredentials;
     if (sent.tool === 'faa_airmen_verify_remote_pilot')
       parts.push(
@@ -917,14 +938,29 @@ function single(
 function pageEnrichment(
   returnedCount: number,
   total: number,
-  offset: number,
+  page: ReturnType<typeof paging>,
   enrichment: SingleEnrichment,
   empty: string,
-  clamped: boolean,
+  tool: PersonTool | 'faa_airmen_list_reference',
+  ctx?: Context,
 ): ListEnrichment {
+  ctx?.signal.throwIfAborted();
+  const {
+    values: { offset, limit },
+    requestedLimit,
+    strict,
+  } = page;
+  const record = (rule: 'limit_clamped' | 'deep_offset') => {
+    const labels = { tool, rule };
+    ctx?.log.info('FAA paging bound relaxed', labels);
+    pagingRelaxations.add(1, labels);
+  };
+  const clamped = requestedLimit > limit;
+  if (clamped) record('limit_clamped');
+  if (offset > strictMaxOffset) record('deep_offset');
   const next = offset + returnedCount;
   const remaining = returnedCount > 0 && next < total;
-  const atPagingCap = remaining && next > 10000;
+  const atPagingCap = strict && remaining && next > strictMaxOffset;
   const hasMore = remaining && !atPagingCap;
   const extra =
     total === 0
@@ -942,7 +978,7 @@ function pageEnrichment(
     notice: [
       enrichment.notice,
       extra,
-      clamped ? limitClamped : '',
+      clamped ? `Requested limit ${requestedLimit} was reduced to ${limit}.` : '',
       atPagingCap ? 'Narrow the filters to reach remaining results within the offset cap.' : '',
     ]
       .filter(Boolean)
@@ -954,8 +990,6 @@ function pageEnrichment(
 interface PeopleQuery<T> {
   /** faa_airmen_verify_certificate only: the certificate type code sent. */
   certificateType?: string;
-  /** Whether the requested limit exceeded the maximum. */
-  clamped: boolean;
   /** Rating codes and type ratings sent, after repeats collapse. */
   codeCount: number;
   credentials: CredentialFilter[];
@@ -965,7 +999,7 @@ interface PeopleQuery<T> {
    * result's count keeps when it drops the rating codes.
    */
   instructor?: { type: InstructorType; certificate: Where };
-  page: Required<Paging>;
+  page: ReturnType<typeof paging>;
   project(airman: Airman, certificates: Certificate[]): T;
   qualify?: Where;
   /** Rating codes sent, without their levels. */
@@ -1073,7 +1107,7 @@ export class AirmenRegistryService {
           .prepare<Row>(
             `SELECT a.* FROM airmen a WHERE ${where.sql} ORDER BY a.last_name_normalized,a.first_name_normalized,a.unique_id LIMIT ? OFFSET ?`,
           )
-          .all(...where.bindings, page.limit, page.offset);
+          .all(...where.bindings, page.values.limit, page.values.offset);
         const certs = certificates(
           lease.db,
           rows.map((row) => row.unique_id ?? ''),
@@ -1097,6 +1131,7 @@ export class AirmenRegistryService {
             return {
               ...common,
               identity: [],
+              punctuationOnly: [],
               required: [],
               // bun:sqlite reports a missing row as null, better-sqlite3 as undefined.
               idExists: Boolean(
@@ -1109,6 +1144,10 @@ export class AirmenRegistryService {
           return {
             ...common,
             identity: sentIdentity,
+            punctuationOnly: (['lastName', 'firstName', 'city'] as const).filter((field) => {
+              const term = selectorValue[field];
+              return term && !/[\p{L}\p{N}]/u.test(field === 'city' ? term : foldName(term));
+            }),
             required: [...retryKeeps[query.tool], ...(this.serving.redacted ? redactedKeeps : [])],
             /**
              * One extra count without the credential filters separates a name or location miss from
@@ -1124,7 +1163,7 @@ export class AirmenRegistryService {
         const enrichment = pageEnrichment(
           matches.length,
           total,
-          page.offset,
+          page,
           single(
             lease.provenance,
             query.filters,
@@ -1133,7 +1172,8 @@ export class AirmenRegistryService {
             hasSourceQualityIssue(matches.flatMap(query.returned)),
           ),
           total === 0 ? zeroResultNotice(sent()) : '',
-          query.clamped,
+          query.tool,
+          ctx,
         );
         return { data: { matches }, enrichment };
       },
@@ -1148,7 +1188,7 @@ export class AirmenRegistryService {
     keys(input, [...identityKeys, ...pageKeys, ...CREDENTIAL_FILTERS]);
     const serving = searchServing(input, this.serving);
     const selected = selector(input, serving),
-      { page, clamped } = paging(input, serving),
+      page = paging(input, this.config, serving),
       filters = normalizedCredentials(input, serving);
     if (selected.mode === 'name') nameGate(selected, serving, personHint);
     return this.people(
@@ -1164,9 +1204,8 @@ export class AirmenRegistryService {
         return {
           tool: 'faa_airmen_verify_certificate',
           page,
-          clamped,
           ...(echo.certificateType && { certificateType: echo.certificateType }),
-          filters: { ...selected, ...page, ...echo },
+          filters: { ...selected, ...page.values, ...echo },
           credentials,
           codeCount: (echo.ratingCodes?.length ?? 0) + (echo.typeRatings?.length ?? 0),
           ratingCodes: filters.ratings.map(({ code }) => code),
@@ -1180,8 +1219,13 @@ export class AirmenRegistryService {
   }
   /** Count each primary BASIC identity once, without reading or returning person records. */
   countAirmen(input: CountInput, ctx?: Context): Promise<QueryResult<CountData>> {
-    keys(input, ['groupBy', 'state', ...CREDENTIAL_FILTERS]);
-    const { groupBy } = input;
+    const { groupBy, includeMedicalBreakdown } = input;
+    if (includeMedicalBreakdown && this.serving.redacted)
+      redactionRefusal(
+        'Medical reporting counts are unavailable',
+        `For geography totals, omit includeMedicalBreakdown or set it to false; ${operatorOff} for medical counts.`,
+      );
+    keys(input, ['groupBy', 'state', 'includeMedicalBreakdown', ...CREDENTIAL_FILTERS]);
     if (groupBy !== 'state' && groupBy !== 'region') invalid('groupBy');
     const state = stateCode(input.state);
     const filters = normalizedCredentials(input, this.serving);
@@ -1210,21 +1254,68 @@ export class AirmenRegistryService {
               ]
             : []),
         ];
-        const rows = db
-          .prepare<{ code: string | null; count: number }>(
-            `SELECT ${group} AS code, COUNT(*) AS count FROM airmen a ${clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''} GROUP BY 1 ORDER BY 1`,
-          )
-          .all(
-            ...(groupBy === 'state' && !state ? states : []),
-            ...(state ? [state] : []),
-            ...credential.bindings,
+        const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+        const bindings = [
+          ...(groupBy === 'state' && !state ? states : []),
+          ...(state ? [state] : []),
+          ...credential.bindings,
+        ];
+        type Bucket = { code: string | null; count: number };
+        let medicalBreakdown: MedicalCohort[] | undefined;
+        if (includeMedicalBreakdown) {
+          // Choose one intact record before grouping. The left join retains airmen with no fields.
+          const rows = db
+            .prepare<
+              Bucket & {
+                med_class: string | null;
+                medical: number;
+                expiry: number;
+                course: number;
+                cmec: number;
+              }
+            >(`SELECT ${group} AS code, m.med_class,
+              m.med_date IS NOT NULL AS medical, m.med_exp_date IS NOT NULL AS expiry,
+              m.basicmed_course_date IS NOT NULL AS course, m.basicmed_cmec_date IS NOT NULL AS cmec,
+              COUNT(*) AS count
+            FROM airmen a LEFT JOIN medical_records m ON m.rowid=(
+              SELECT r.rowid FROM medical_records r WHERE r.unique_id=a.unique_id
+              ORDER BY instr(r.source_families, '"pilot"')>0 DESC, r.tuple LIMIT 1
+            ) ${where}
+            GROUP BY 1,2,3,4,5,6 ORDER BY 1,2,3,4,5,6`)
+            .all(...bindings);
+          medicalBreakdown = rows.map(
+            ({ code, count, med_class, medical, expiry, course, cmec }) => ({
+              code,
+              count,
+              ...(med_class && { medicalClass: describeCode(med_class, 'medical') }),
+              medicalDate: Boolean(medical),
+              medicalExpireDate: Boolean(expiry),
+              basicMedCourseDate: Boolean(course),
+              basicMedCmecDate: Boolean(cmec),
+            }),
           );
-        const groups = rows.flatMap(({ code, count }) => (code === null ? [] : [{ code, count }]));
-        const missing = rows.find(({ code }) => code === null)?.count ?? 0;
-        const totalCount = rows.reduce((total, { count }) => total + count, 0);
+        }
+        const buckets =
+          medicalBreakdown ??
+          db
+            .prepare<Bucket>(
+              `SELECT ${group} AS code, COUNT(*) AS count FROM airmen a ${where} GROUP BY 1 ORDER BY 1`,
+            )
+            .all(...bindings);
+        const totals = new Map<string | null, number>();
+        let totalCount = 0;
+        for (const { code, count } of buckets) {
+          totals.set(code, (totals.get(code) ?? 0) + count);
+          totalCount += count;
+        }
+        const missing = totals.get(null) ?? 0;
+        const groups = [...totals].flatMap(([code, count]) =>
+          code === null ? [] : [{ code, count }],
+        );
         return {
           data: {
             groups,
+            ...(medicalBreakdown && { medicalBreakdown }),
             totalCount,
             ...(groupBy === 'state'
               ? { groupBy, noState: missing }
@@ -1234,9 +1325,14 @@ export class AirmenRegistryService {
             provenance,
             { groupBy, ...(state && { state }), ...credentialEcho(resolved) },
             this.serving,
-            totalCount
-              ? ''
-              : 'No primary BASIC identity matched these filters in the releasable snapshot.',
+            [
+              totalCount
+                ? ''
+                : 'No primary BASIC identity matched these filters in the releasable snapshot.',
+              medicalBreakdown ? medicalDisclaimer : '',
+            ]
+              .filter(Boolean)
+              .join(' '),
           ),
         };
       },
@@ -1251,15 +1347,14 @@ export class AirmenRegistryService {
     keys(input, [...identityKeys, ...pageKeys]);
     const serving = searchServing(input, this.serving);
     const selected = selector(input, serving),
-      { page, clamped } = paging(input, serving);
+      page = paging(input, this.config, serving);
     if (selected.mode === 'name') nameGate(selected, serving, personHint);
     return this.people(
       selected,
       () => ({
         tool: 'faa_airmen_verify_remote_pilot',
         page,
-        clamped,
-        filters: { ...selected, ...page, certificateType: 'U' },
+        filters: { ...selected, ...page.values, certificateType: 'U' },
         credentials: [],
         codeCount: 0,
         ratingCodes: [],
@@ -1282,7 +1377,7 @@ export class AirmenRegistryService {
     const serving = searchServing(input, this.serving);
     locationGate(input, serving, locationRetry.instructors);
     const selected = names(input, serving),
-      { page, clamped } = paging(input, serving),
+      page = paging(input, this.config, serving),
       instructorType = input.instructorType ?? 'both';
     if (!['flight', 'ground', 'both'].includes(instructorType)) invalid('instructorType', serving);
     const ratings = codeFilters(input.ratingCodes, 'ratingCodes', serving);
@@ -1310,10 +1405,9 @@ export class AirmenRegistryService {
         return {
           tool: 'faa_airmen_search_instructors',
           page,
-          clamped,
           filters: {
             ...selected,
-            ...page,
+            ...page.values,
             instructorType,
             ratingCodes: ratings.map(codeLabel),
             ratingSemantics: 'all codes on the same qualifying certificate',
@@ -1437,7 +1531,7 @@ export class AirmenRegistryService {
     ctx?: Context,
   ): Promise<QueryResult<ReferenceData, ListEnrichment>> {
     keys(input, ['topic', 'filter', ...pageKeys]);
-    const { page, clamped } = paging(input),
+    const page = paging(input, this.config),
       filter = text(input.filter, 'filter', { max: 80 }),
       topic = input.topic;
     if (!REFERENCE_TOPICS.includes(topic)) invalid('topic');
@@ -1447,7 +1541,7 @@ export class AirmenRegistryService {
         'filter applies only to topics certificate_types, certificate_levels, ratings, and type_ratings.',
         'Retry without filter for this topic.',
       );
-    const appliedFilters = { topic, ...page, ...(filter && { filter }) };
+    const appliedFilters = { topic, ...page.values, ...(filter && { filter }) };
     const finish = (
       entries: ReferenceData['entries'],
       provenance: Provenance | null,
@@ -1466,14 +1560,16 @@ export class AirmenRegistryService {
       const enrichment = provenance
         ? single(provenance, appliedFilters, this.serving)
         : { provenance: null, appliedFilters, notice: '', piiRedacted: this.serving.redacted };
-      const entriesOnPage = filtered.slice(page.offset, page.offset + page.limit);
+      const { offset, limit } = page.values;
+      const entriesOnPage = filtered.slice(offset, offset + limit);
       const pagingEnrichment = pageEnrichment(
         entriesOnPage.length,
         filtered.length,
-        page.offset,
+        page,
         enrichment,
         'No reference entry matched; retry faa_airmen_list_reference without filter.',
-        clamped,
+        'faa_airmen_list_reference',
+        ctx,
       );
       return {
         data: { topic, entries: entriesOnPage, ...(mirrorStatus && { mirrorStatus }) },

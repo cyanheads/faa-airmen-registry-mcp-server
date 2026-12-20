@@ -59,9 +59,9 @@ export const verifyCertificateTool = tool('faa_airmen_verify_certificate', {
     {
       reason: 'invalid_filter',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'Unknown or ambiguous credential, invalid location, or malformed filter.',
+      when: 'Unknown or ambiguous credential or rating slot level, invalid location, malformed filter, or invalid paging value.',
       recovery:
-        'Correct the filter the error names, taking its codes from the matching faa_airmen_list_reference topic (certificate_types, certificate_levels, ratings, or type_ratings), then retry.',
+        'Correct the named filter using faa_airmen_list_reference topic certificate_types, certificate_levels, ratings, or type_ratings. For paging errors, use limit 1–500 and offset 0 or nextOffset.',
       retryable: false,
       thrownBy: 'service',
     },

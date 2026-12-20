@@ -38,9 +38,9 @@ export const listReferenceTool = tool('faa_airmen_list_reference', {
     {
       reason: 'invalid_filter',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'Invalid reference topic, filter text, or filter/topic combination after normalization.',
+      when: 'Invalid reference topic, filter text, or filter/topic combination after normalization, or invalid paging value.',
       recovery:
-        'Retry faa_airmen_list_reference with a listed topic; use filter only for certificate_types, certificate_levels, ratings, or type_ratings, with at most 80 normalized characters.',
+        'Use a listed topic. Apply filter only to certificate_types, certificate_levels, ratings, or type_ratings with at most 80 normalized characters. For paging errors, use limit 1–500 and offset 0 or nextOffset.',
       retryable: false,
       thrownBy: 'service',
     },

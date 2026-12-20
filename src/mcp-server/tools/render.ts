@@ -8,8 +8,9 @@ import { markdownLink } from '@cyanheads/mcp-ts-core/utils';
 /** Render arbitrary JSON data without allowing embedded source strings to end the fence. */
 export function renderJson(value: unknown): string {
   const json = JSON.stringify(value, null, 2);
-  const runs = json.match(/`+/g) ?? [];
-  const fence = '`'.repeat(Math.max(3, ...runs.map((run) => run.length + 1)));
+  let width = 3;
+  for (const [run] of json.matchAll(/`+/g)) width = Math.max(width, run.length + 1);
+  const fence = '`'.repeat(width);
   const urls = new Set<string>();
   function visit(item: unknown): void {
     if (typeof item === 'string') {

@@ -130,8 +130,8 @@ function captureIdentityPlans(registry: AirmenRegistryService): string[][] {
   });
   return plans;
 }
-/** Drop the first-name index from the published generation, reproducing an older import's layout. */
-async function dropFirstNameIndex(directory: string): Promise<{ before: number; after: number }> {
+/** Open a synthetic generation for fixture setup, before the first reader acquires it. */
+async function writableSnapshot(directory: string) {
   const { generation } = JSON.parse(await readFile(join(directory, 'CURRENT'), 'utf8')) as {
     generation: string;
   };
@@ -148,6 +148,11 @@ async function dropFirstNameIndex(directory: string): Promise<{ before: number; 
           path,
         )
       : new (await import('better-sqlite3')).default(path);
+  return db;
+}
+/** Drop the first-name index from the published generation, reproducing an older import's layout. */
+async function dropFirstNameIndex(directory: string): Promise<{ before: number; after: number }> {
+  const db = await writableSnapshot(directory);
   const count = () =>
     (
       db
@@ -191,19 +196,21 @@ function serviceAt(
   {
     includeLocation = false,
     redactPii = false,
+    clampLimits = true,
     bytes = zipSource(),
     fetch = sourceFetch(bytes),
     clock = () => new Date('2026-10-20T00:00:00Z'),
   }: {
     includeLocation?: boolean;
     redactPii?: boolean;
+    clampLimits?: boolean;
     bytes?: Buffer;
     fetch?: typeof globalThis.fetch;
     clock?: () => Date;
   } = {},
 ) {
   return new AirmenRegistryService(
-    { mirrorDir, includeLocation, staleAfterDays: 45, redactPii },
+    { mirrorDir, includeLocation, staleAfterDays: 45, redactPii, clampLimits },
     { fetch, clock },
   );
 }
@@ -463,13 +470,13 @@ describe('offline FAA registry queries', () => {
       located = service(true);
     const ratingCodes = [
       'invalid_filter',
-      'ratingCodes must be 1–11 codes, each 1–30 letters, digits, spaces, or hyphens, optionally after a one-letter level and a slash.',
+      'ratingCodes must be 1–11 codes, each 1–30 letters, digits, spaces, or hyphens, optionally prefixed by a level (A, C, P, V, T, S, U, W, F, G, E, H, X, M, R, I, L, D, N, J or a letter observed for that rating) and a slash.',
       'Call faa_airmen_list_reference with topic ratings and send listed codes, bare or as level/code such as F/INSTA.',
     ] as const;
     const state = [stateRule.reason, stateRule.message, stateRule.hint] as const;
     const typeRatings = [
       'invalid_filter',
-      'typeRatings must be 1–11 designators, each 1–30 letters, digits, spaces, or hyphens, optionally after a one-letter level and a slash.',
+      'typeRatings must be 1–11 designators, each 1–30 letters, digits, spaces, or hyphens, optionally prefixed by a level (A, C, P, V, T, S or a letter observed for that designator) and a slash.',
       'Call faa_airmen_list_reference with topic type_ratings and send listed designators, bare or as level/designator such as A/B-737.',
     ] as const;
     const levelNeedsType = [
@@ -586,15 +593,15 @@ describe('offline FAA registry queries', () => {
         [
           'invalid_filter',
           'limit must be a whole number of at least 1.',
-          'Send limit from 1 to 50; a larger limit returns at most 50.',
+          'Send a whole number from 1 to 500 for limit.',
         ],
       ],
       [
-        () => registry.verifyCertificates({ mode: 'name', lastName: 'X', offset: 10001 }),
+        () => registry.verifyCertificates({ mode: 'name', lastName: 'X', offset: -1 }),
         [
           'invalid_filter',
-          'offset must be a whole number from 0 to 10000.',
-          'Follow nextOffset, or narrow the filters to reach results beyond offset 10000.',
+          'offset must be a nonnegative safe integer.',
+          'Start at offset 0 or follow nextOffset.',
         ],
       ],
       [
@@ -1096,53 +1103,44 @@ describe('offline FAA registry queries', () => {
     expect(blank.enrichment.totalCount).toBe(6);
   });
 
-  it('clamps a limit above 50 to 50 with a notice and the effective limit echoed', async () => {
+  it('echoes the effective page size and names both limits only when clamped', async () => {
     const registry = await boundary();
-    const clamped = 'A limit above 50 returns at most 50.';
-    const fifty = await registry.verifyCertificates({
-      mode: 'name',
-      lastName: 'TESTER',
-      limit: 50,
-    });
-    expect(fifty.enrichment.notice).not.toContain(clamped);
-    for (const limit of [51, 100, 10000]) {
-      const result = await registry.verifyCertificates({ mode: 'name', lastName: 'TESTER', limit });
-      expect(result.data).toEqual(fifty.data);
+    const request = { mode: 'name', lastName: 'TESTER' } as const;
+    const full = await registry.verifyCertificates({ ...request, limit: 500 });
+    expect(full.enrichment.appliedFilters.limit).toBe(500);
+    expect(full.enrichment.notice).not.toContain('Requested limit');
+    for (const limit of [501, 800, 10000]) {
+      const result = await registry.verifyCertificates({ ...request, limit });
+      expect(result.data).toEqual(full.data);
       expect(result.enrichment).toEqual({
-        ...fifty.enrichment,
-        appliedFilters: { ...fifty.enrichment.appliedFilters, limit: 50 },
-        notice: `${fifty.enrichment.notice} ${clamped}`,
+        ...full.enrichment,
+        notice: `${full.enrichment.notice} Requested limit ${limit} was reduced to 500.`,
       });
     }
-    const past = await registry.verifyCertificates({
-      mode: 'name',
-      lastName: 'TESTER',
-      limit: 1000,
-      offset: 5,
-    });
+    const past = await registry.verifyCertificates({ ...request, limit: 1000, offset: 5 });
     expect(past.enrichment).toMatchObject({ totalCount: 5, returnedCount: 0, nextOffset: null });
     expect(past.enrichment.notice).toContain(
-      `This page is past the available results; repeat the same tool with offset 0. ${clamped}`,
+      'This page is past the available results; repeat the same tool with offset 0. Requested limit 1000 was reduced to 500.',
     );
-    const instructors = await registry.searchInstructors({ state: 'WA', limit: 51 });
-    expect(instructors.enrichment.appliedFilters.limit).toBe(50);
-    expect(instructors.enrichment.notice).toContain(clamped);
-    const reference = await registry.listReference({ topic: 'ratings', limit: 100 });
-    const referenceFifty = await registry.listReference({ topic: 'ratings', limit: 50 });
-    expect(reference.data).toEqual(referenceFifty.data);
-    expect(referenceFifty.enrichment).toMatchObject({
-      returnedCount: 50,
-      nextOffset: 50,
+    const instructors = await registry.searchInstructors({ state: 'WA', limit: 501 });
+    expect(instructors.enrichment.appliedFilters.limit).toBe(500);
+    expect(instructors.enrichment.notice).toContain('Requested limit 501 was reduced to 500.');
+    const reference = await registry.listReference({ topic: 'ratings', limit: 800 });
+    const exact = await registry.listReference({ topic: 'ratings', limit: 500 });
+    expect(reference.data).toEqual(exact.data);
+    expect(exact.enrichment).toMatchObject({
+      returnedCount: 55,
+      nextOffset: null,
       notice: '',
     });
     expect(reference.enrichment).toEqual({
-      ...referenceFifty.enrichment,
-      appliedFilters: { ...referenceFifty.enrichment.appliedFilters, limit: 50 },
-      notice: clamped,
+      ...exact.enrichment,
+      appliedFilters: { ...exact.enrichment.appliedFilters, limit: 500 },
+      notice: 'Requested limit 800 was reduced to 500.',
     });
     const walked: string[] = [];
     for (let offset: number | null = 0; offset !== null; ) {
-      const page = await registry.listReference({ topic: 'ratings', limit: 100, offset });
+      const page = await registry.listReference({ topic: 'ratings', limit: 50, offset });
       walked.push(...page.data.entries.map((entry) => entry.code));
       offset = page.enrichment.nextOffset;
     }
@@ -1186,10 +1184,10 @@ describe('offline FAA registry queries', () => {
       atPagingCap: false,
     });
     expect(all.enrichment.notice).toBe(`${limits} ${locationOff}`);
-    const clampedPage = await search({ limit: 100 });
+    const clampedPage = await search({ limit: 800 });
     expect(personIds(clampedPage)).toEqual(ids);
     expect(clampedPage.enrichment.notice).toBe(
-      `${limits} ${locationOff} A limit above 50 returns at most 50.`,
+      `${limits} ${locationOff} Requested limit 800 was reduced to 500.`,
     );
     const full = await search({ limit: 2 });
     expect(full.enrichment).toMatchObject({ returnedCount: 2, hasMore: true, nextOffset: 2 });
@@ -1201,15 +1199,15 @@ describe('offline FAA registry queries', () => {
       nextOffset: null,
     });
     expect(last.enrichment.notice).toBe(`${limits} ${locationOff}`);
-    const clampedFull = await registry.listReference({ topic: 'type_ratings', limit: 100 });
+    const clampedFull = await registry.listReference({ topic: 'type_ratings', limit: 800 });
     expect(clampedFull.enrichment).toMatchObject({
       totalCount: 75,
-      returnedCount: 50,
-      hasMore: true,
-      nextOffset: 50,
+      returnedCount: 75,
+      hasMore: false,
+      nextOffset: null,
     });
     expect(clampedFull.enrichment.notice).toBe(
-      `${limits} ${locationOff} A limit above 50 returns at most 50.`,
+      `${limits} ${locationOff} Requested limit 800 was reduced to 500.`,
     );
     const ratings = await registry.listReference({ topic: 'ratings', limit: 50 });
     expect(ratings.enrichment).toMatchObject({
@@ -1256,6 +1254,20 @@ describe('offline FAA registry queries', () => {
         ).toEqual(oracle(nameMatch, terms));
     },
   );
+
+  it('keeps literal punctuation hits and past-end pages free of no-match guidance', async () => {
+    const registry = await boundary();
+    const query = { mode: 'name', lastName: '%', firstName: '_', nameMatch: 'prefix' } as const;
+    const hit = await registry.verifyCertificates(query);
+    expect(personIds(hit)).toEqual(['A1000010']);
+    const past = await registry.verifyCertificates({ ...query, offset: 1 });
+    expect(past.enrichment).toMatchObject({ totalCount: 1, returnedCount: 0 });
+    expect(past.enrichment.notice).toContain('past the available results');
+    for (const result of [hit, past]) {
+      expect(result.enrichment.notice).not.toContain(absence);
+      expect(result.enrichment.notice).not.toContain('letters or digits');
+    }
+  });
 
   it('pins representative matches for each nameMatch and defaults to whole leading words', async () => {
     const registry = await boundary();
@@ -1919,9 +1931,9 @@ describe('offline FAA registry queries', () => {
       expect(JSON.stringify(error)).not.toContain('PRIVATE INPUT');
       expect(JSON.stringify(error)).not.toContain(directory);
     }
-    // A limit above 50 and a repeated rating code pass validation and reach the (missing) mirror.
+    // An oversized limit and a repeated rating code pass validation and reach the missing mirror.
     await expect(
-      registry.verifyCertificates({ mode: 'name', lastName: 'PRIVATE INPUT', limit: 51 }),
+      registry.verifyCertificates({ mode: 'name', lastName: 'PRIVATE INPUT', limit: 501 }),
     ).rejects.toMatchObject({ data: { reason: 'mirror_missing' } });
     await expect(
       registry.searchInstructors({ state: 'WA', ratingCodes: ['ASEL', 'asel'] }),
@@ -1935,8 +1947,65 @@ describe('offline FAA registry queries', () => {
     });
   });
 
+  it('walks duplicate names with missing states and ordered type ratings beyond offset 10500', async () => {
+    const registry = serviceAt(directory, { redactPii: true });
+    await registry.initialize();
+    // Populate the tail directly to exercise SQLite paging without timing another large CSV import.
+    const db = await writableSnapshot(directory);
+    try {
+      db.exec(`
+        BEGIN;
+        WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x WHERE n < 10502)
+        INSERT INTO airmen SELECT 'A'||(1000000+n),'SYNTHETIC','PAGING','SYNTHETIC','PAGING',NULL,NULL,NULL,NULL,NULL,'["pilot","nonpilot"]' FROM x;
+        INSERT INTO identity_variants SELECT unique_id,'pilot','basic',first_name,last_name,first_name,last_name,NULL,NULL,NULL,NULL,NULL,'t' FROM airmen WHERE last_name='PAGING';
+        INSERT INTO certificates SELECT unique_id,unique_id,first_name,last_name,'F',NULL,NULL,'["pilot"]' FROM airmen WHERE last_name='PAGING';
+        INSERT INTO certificates SELECT 'u'||unique_id,unique_id,first_name,last_name,'U',NULL,NULL,'["nonpilot"]' FROM airmen WHERE last_name='PAGING';
+        INSERT INTO ratings SELECT unique_id,'type_rating',1,unique_id,NULL,unique_id FROM airmen WHERE last_name='PAGING';
+        COMMIT;
+      `);
+    } finally {
+      db.close();
+    }
+    const expected = Array.from({ length: 10502 }, (_, i) => `A${1000001 + i}`);
+    const name = { firstName: 'SYNTHETIC', lastName: 'PAGING', limit: 500 };
+    const walks = [
+      (offset: number) => registry.verifyCertificates({ mode: 'name', ...name, offset }),
+      (offset: number) => registry.searchInstructors({ ...name, offset }),
+      (offset: number) => registry.verifyRemotePilot({ mode: 'name', ...name, offset }),
+      (offset: number) => registry.listReference({ topic: 'type_ratings', limit: 500, offset }),
+    ];
+    for (const read of walks) {
+      const ids: string[] = [];
+      for (let offset: number | null = 0; offset !== null; ) {
+        const { data, enrichment }: Awaited<ReturnType<typeof read>> = await read(offset);
+        const page =
+          'matches' in data
+            ? data.matches.map((m) => m.airman.uniqueId)
+            : data.entries.map((e) => e.code);
+        ids.push(...page);
+        expect(enrichment).toMatchObject({
+          totalCount: 10502,
+          returnedCount: offset === 10500 ? 2 : 500,
+          hasMore: ids.length < 10502,
+          nextOffset: ids.length < 10502 ? ids.length : null,
+          atPagingCap: false,
+          piiRedacted: true,
+        });
+        offset = enrichment.nextOffset;
+      }
+      expect(ids).toEqual(expected);
+      const past = await read(Number.MAX_SAFE_INTEGER);
+      expect(past.enrichment).toMatchObject({
+        returnedCount: 0,
+        nextOffset: null,
+        atPagingCap: false,
+        notice: expect.stringContaining('past the available results'),
+      });
+    }
+  });
+
   it('reports the offset cap using actual remaining people', async () => {
-    const ids = Array.from({ length: 10003 }, (_, index) => `A${String(index).padStart(7, '0')}`);
+    const ids = ['A0010000', 'A0010001', 'A0010002'];
     const long = Object.fromEntries(
       Array.from({ length: 30 }, (_, index) => [index + 18, `P/SYNTH-${index}-${'X'.repeat(40)}`]),
     );
@@ -1946,13 +2015,39 @@ describe('offline FAA registry queries', () => {
         pilotCert: ids.map((id, index) =>
           certificateRow(id, true, {
             17: 'P/SYNTH-1',
-            ...(index >= 10000 && index < 10002 && long),
+            ...(index < 2 && long),
           }),
         ),
       }),
     );
-    const registry = service(false, bytes);
+    const registry = serviceAt(directory, { bytes, clampLimits: false });
     await registry.initialize();
+    // Import the records at the cap and seed the 10,000 preceding matches in one transaction.
+    const db = await writableSnapshot(directory);
+    try {
+      db.exec(`
+        BEGIN;
+        WITH RECURSIVE x(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM x WHERE n < 9999)
+        INSERT INTO airmen SELECT printf('A%07d',n),'SYNTHETIC','FIXTURE','SYNTHETIC','FIXTURE','WA','USA','NM',NULL,NULL,'["pilot"]' FROM x;
+        INSERT INTO identity_variants SELECT unique_id,'pilot','basic',first_name,last_name,first_name,last_name,'WA','USA','NM',NULL,NULL,'t' FROM airmen WHERE unique_id < 'A0010000';
+        INSERT INTO certificates SELECT unique_id,unique_id,first_name,last_name,'P','P',NULL,'["pilot"]' FROM airmen WHERE unique_id < 'A0010000';
+        INSERT INTO ratings SELECT record_id,'type_rating',1,'P/SYNTH-1','P','SYNTH-1' FROM certificates WHERE unique_id < 'A0010000';
+        COMMIT;
+      `);
+    } finally {
+      db.close();
+    }
+    const before = await registry.verifyCertificates({
+      mode: 'name',
+      lastName: 'FIXTURE',
+      offset: 9990,
+    });
+    expect(before.enrichment).toMatchObject({
+      returnedCount: 10,
+      hasMore: true,
+      nextOffset: 10000,
+      atPagingCap: false,
+    });
     const result = await registry.verifyCertificates({
       mode: 'name',
       lastName: 'FIXTURE',
@@ -1999,6 +2094,10 @@ describe('offline FAA registry queries', () => {
       nextOffset: null,
       atPagingCap: true,
     });
+    expect(personIds(twoAtCap)).toEqual(['A0010000', 'A0010001']);
+    for (const match of twoAtCap.data.matches) {
+      expect(match.certificates[0]?.typeRatings).toHaveLength(31);
+    }
     expect(twoAtCap.enrichment.notice).toBe(capped);
   });
 
@@ -2371,6 +2470,62 @@ describe('zero-result notice routing by the filters sent', () => {
     enrichment: { notice: string; totalCount: number; returnedCount: number };
   }>;
   const name = { mode: 'name', lastName: 'credential' } as const;
+
+  it('names only filters with no letters or digits before the existing retry guidance', async () => {
+    const service = serviceAt(mirror.directory, { includeLocation: true });
+    const hint =
+      'The selected search treats remaining punctuation literally, so enter firstName as written in the FAA record (no letters or digits remain after normalization).';
+    for (const firstName of ['---', '-', '*', '?']) {
+      const input = { ...name, firstName };
+      const certificate = await service.verifyCertificates(input);
+      expect(certificate.enrichment.notice).toBe(`${limits} ${absence} ${hint} ${fewer}`);
+      const remote = await service.verifyRemotePilot({ ...input, nameMatch: 'exact' });
+      expect(remote.enrichment.notice).toBe(
+        `${limits} ${absence} ${hint} ${remoteByName} ${fewer}`,
+      );
+      const instructor = await service.searchInstructors({
+        firstName,
+        lastName: name.lastName,
+        nameMatch: 'prefix',
+      });
+      expect(instructor.enrichment.notice).toBe(`${limits} ${absence} ${hint} ${fewer}`);
+    }
+    const multiple = await service.verifyCertificates({
+      mode: 'name',
+      lastName: '*',
+      firstName: "'.?",
+      city: '...',
+      ratingCodes: ['ASEL'],
+    });
+    expect(multiple.enrichment.notice).toBe(
+      `${limits} ${absence} ${hint.replace('firstName', 'lastName, firstName and city')} No person matches this name search even without ratingCodes. ${fewer}`,
+    );
+  });
+
+  it('keeps ordinary misses, blank names, folded-empty errors and redaction gates distinct', async () => {
+    const service = serviceAt(mirror.directory, { includeLocation: true });
+    for (const firstName of ["O'Brien", 'Smith-Jones', 'É', '李', 'И', 'A', '٩', 'Ⅲ', '   ']) {
+      const result = await service.verifyCertificates({
+        mode: 'name',
+        lastName: 'absent',
+        firstName,
+      });
+      expect(result.enrichment.notice).toBe(
+        `${limits} ${absence} ${firstName.trim() ? fewer : identifiersRoute}`,
+      );
+    }
+    for (const lastName of ['...', "'"])
+      expect(
+        await rejection(() => service.verifyCertificates({ mode: 'name', lastName })),
+      ).toMatchObject({ reason: 'invalid_identity' });
+    const redacted = serviceAt(mirror.directory, { redactPii: true });
+    expect(await rejection(() => redacted.searchInstructors({ lastName: '---' }))).toMatchObject({
+      reason: 'pii_redacted',
+    });
+    const result = await redacted.searchInstructors({ lastName: '---', firstName: 'X' });
+    expect(result.enrichment.notice).toContain('enter lastName as written');
+    expect(result.enrichment.notice).not.toContain('---');
+  });
 
   it.each<[string, Search, string[]]>([
     [
@@ -3220,12 +3375,12 @@ describe('personal-data redaction', () => {
       [
         (s) => s.searchInstructors({ firstName: 'synthetic', ratingCodes: ['NOT/A/CODE!'] }),
         'invalid_filter',
-        'ratingCodes must be 1–11 codes, each 1–30 letters, digits, spaces, or hyphens, optionally after a one-letter level and a slash.',
+        'ratingCodes must be 1–11 codes, each 1–30 letters, digits, spaces, or hyphens, optionally prefixed by a level (A, C, P, V, T, S, U, W, F, G, E, H, X, M, R, I, L, D, N, J or a letter observed for that rating) and a slash.',
       ],
       [
         (s) => s.verifyCertificates({ ...full, typeRatings: ['B-737/A'] }),
         'invalid_filter',
-        'typeRatings must be 1–11 designators, each 1–30 letters, digits, spaces, or hyphens, optionally after a one-letter level and a slash.',
+        'typeRatings must be 1–11 designators, each 1–30 letters, digits, spaces, or hyphens, optionally prefixed by a level (A, C, P, V, T, S or a letter observed for that designator) and a slash.',
       ],
     ] as [Call, string, string][])
       for (const redactPii of [false, true]) {
@@ -3423,7 +3578,7 @@ describe('personal-data redaction', () => {
       [
         (s) => s.verifyCertificates({ ...lastNameOnly, typeRatings: ['B-737/A'] }),
         'invalid_filter',
-        'typeRatings must be 1–11 designators, each 1–30 letters, digits, spaces, or hyphens, optionally after a one-letter level and a slash.',
+        'typeRatings must be 1–11 designators, each 1–30 letters, digits, spaces, or hyphens, optionally prefixed by a level (A, C, P, V, T, S or a letter observed for that designator) and a slash.',
         'Call faa_airmen_list_reference with topic type_ratings and send listed designators, bare or as level/designator such as A/B-737.',
         true,
         (s) => s.verifyCertificates({ ...full, typeRatings: ['C/SYNTH-1'] }),
@@ -3437,10 +3592,10 @@ describe('personal-data redaction', () => {
         (s) => s.verifyCertificates(full),
       ],
       [
-        (s) => s.verifyCertificates({ ...full, nameMatch: 'prefix', offset: 10001 }),
+        (s) => s.verifyCertificates({ ...full, nameMatch: 'prefix', offset: -1 }),
         'invalid_filter',
-        'offset must be a whole number from 0 to 10000.',
-        'Follow nextOffset, or narrow the filters to reach results beyond offset 10000.',
+        'offset must be a nonnegative safe integer.',
+        'Start at offset 0 or follow nextOffset.',
         true,
         (s) => s.verifyCertificates({ ...full, offset: 0 }),
       ],
@@ -3448,7 +3603,7 @@ describe('personal-data redaction', () => {
         (s) => s.verifyRemotePilot({ ...lastNameOnly, limit: 0 }),
         'invalid_filter',
         'limit must be a whole number of at least 1.',
-        'Send limit from 1 to 50; a larger limit returns at most 50.',
+        'Send a whole number from 1 to 500 for limit.',
         true,
         (s) => s.verifyRemotePilot({ ...full, limit: 1 }),
       ],
@@ -3463,7 +3618,7 @@ describe('personal-data redaction', () => {
       [
         (s) => s.searchInstructors({ firstName: 'synthetic', ratingCodes: ['NOT/A/CODE!'] }),
         'invalid_filter',
-        'ratingCodes must be 1–11 codes, each 1–30 letters, digits, spaces, or hyphens, optionally after a one-letter level and a slash.',
+        'ratingCodes must be 1–11 codes, each 1–30 letters, digits, spaces, or hyphens, optionally prefixed by a level (A, C, P, V, T, S, U, W, F, G, E, H, X, M, R, I, L, D, N, J or a letter observed for that rating) and a slash.',
         'Call faa_airmen_list_reference with topic ratings and send listed codes, bare or as level/code such as F/INSTA.',
         true,
         (s) =>
@@ -3725,7 +3880,7 @@ describe('personal-data redaction', () => {
       const identifierGuidance = await guidance('identifiers');
       if (redactPii)
         expect(identifierGuidance).toMatch(
-          / Personal-data redaction is on: name searches require both lastName and firstName, or a Unique ID; nameMatch prefix and city or ZIP filters are rejected, city and ZIP are withheld, and faa_airmen_check_medical_status is unavailable\. The operator turns it off with FAA_AIRMEN_REDACT_PII=false\.$/,
+          / Personal-data redaction is on: name searches require both lastName and firstName, or a Unique ID; nameMatch prefix and city or ZIP filters are rejected, city and ZIP are withheld, and both faa_airmen_check_medical_status and includeMedicalBreakdown=true on faa_airmen_count_airmen are unavailable\. The operator turns it off with FAA_AIRMEN_REDACT_PII=false\.$/,
         );
       else expect(identifierGuidance).not.toContain('redaction');
     },

@@ -6,7 +6,13 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getAirmenRegistryService } from '@/services/airmen/airmen-registry-service.js';
 import { formatResult, singleTrailer } from '../render.js';
-import { credentialInput, definedInput, nameInput, singleEnrichment } from '../schemas.js';
+import {
+  credentialInput,
+  definedInput,
+  medicalRecordSchema,
+  nameInput,
+  singleEnrichment,
+} from '../schemas.js';
 
 /** Count distinct airmen without submitting an identity or receiving personal records. */
 export const countAirmenTool = tool('faa_airmen_count_airmen', {
@@ -23,6 +29,12 @@ export const countAirmenTool = tool('faa_airmen_count_airmen', {
       state: nameInput.state.describe(
         'Filter by primary USPS state, territory, freely associated state, or military code. Foreign provinces do not match.',
       ),
+      includeMedicalBreakdown: z
+        .boolean()
+        .optional()
+        .describe(
+          'With personal-data redaction off, request counts by reported medical class and presence of medical and BasicMed dates. Defaults to false. These counts do not establish medical fitness or validity.',
+        ),
       ...credentialInput,
     })
     .strict(),
@@ -42,6 +54,27 @@ export const countAirmenTool = tool('faa_airmen_count_airmen', {
           .describe('One geography group with at least one matching airman.'),
       )
       .describe('All populated groups sorted by code.'),
+    medicalBreakdown: z
+      .array(
+        z
+          .object({
+            code: z
+              .string()
+              .nullable()
+              .describe('Geography code, or null for noState or noRegion.'),
+            medicalClass: medicalRecordSchema.shape.medicalClass,
+            medicalDate: z.boolean().describe('A medical date is reported.'),
+            medicalExpireDate: z.boolean().describe('A medical expiry date is reported.'),
+            basicMedCourseDate: z.boolean().describe('A BasicMed course date is reported.'),
+            basicMedCmecDate: z.boolean().describe('A BasicMed examination date is reported.'),
+            count: z.number().int().positive().describe('Distinct airmen with this combination.'),
+          })
+          .describe('One reported combination in a geography group.'),
+      )
+      .optional()
+      .describe(
+        'Populated combinations when requested. Each airman contributes one record, preferring pilot records then the lowest stored tuple. No record means no class and all flags false.',
+      ),
     totalCount: z
       .number()
       .int()
@@ -62,18 +95,31 @@ export const countAirmenTool = tool('faa_airmen_count_airmen', {
   }),
   enrichment: {
     ...singleEnrichment,
+    notice: z
+      .string()
+      .describe(
+        'Snapshot limitations, absence guidance, operational notices, and the medical disclaimer when a breakdown is requested.',
+      ),
     piiRedacted: z
       .boolean()
       .describe(
-        'Whether operator personal-data redaction is enabled. This tool returns only aggregates in either mode.',
+        'Whether operator personal-data redaction is enabled. This tool returns only aggregates in either mode. When true, only geography totals are available and includeMedicalBreakdown must be omitted or false.',
       ),
   },
   enrichmentTrailer: singleTrailer,
   errors: [
     {
+      reason: 'pii_redacted',
+      code: JsonRpcErrorCode.Forbidden,
+      when: 'Personal-data redaction is on and includeMedicalBreakdown is true.',
+      recovery: 'Retry without includeMedicalBreakdown for geography totals only.',
+      retryable: false,
+      thrownBy: 'service',
+    },
+    {
       reason: 'invalid_filter',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'Unknown or ambiguous credential, invalid state, or malformed filter.',
+      when: 'Unknown or ambiguous credential or rating slot level, invalid state, or malformed filter.',
       recovery:
         'Correct the named filter using the appropriate faa_airmen_list_reference topic for credentials or a two-letter USPS code for state.',
       retryable: false,

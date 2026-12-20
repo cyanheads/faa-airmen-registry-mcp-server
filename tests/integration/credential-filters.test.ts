@@ -35,6 +35,10 @@ const archive = zipSource(
         18: 'A/TEST-5',
         19: 'A/TEST5',
         20: 'A/TEST  5',
+        21: 'Z/B-777',
+        22: 'Y/INSTA',
+        7: 'Y/B-737',
+        8: 'Z/AMEL',
       }),
       certificateRow(id, true, { 3: 'F', 4: '', 6: 'F/INSTA', 7: 'F/ZORK' }),
       certificateRow(id, true, { 3: 'K', 4: 'Q' }),
@@ -58,6 +62,8 @@ describe('credential resolution', () => {
 
   it('keeps recognized misses, slot-level semantics, type aliases and observed undocumented codes', async () => {
     for (const filters of [
+      { typeRatings: ['Z/B777'] },
+      { ratingCodes: ['Z/AMEL'] },
       { certificateType: 'pilot', certificateLevel: 'A', typeRatings: ['C/B-737'] },
       { certificateType: 'CFI', ratingCodes: ['F/ZORK'] },
       { certificateType: 'flight_instructor', ratingCodes: ['INSTA'] },
@@ -70,6 +76,8 @@ describe('credential resolution', () => {
     for (const filters of [
       { certificateType: 'P', certificateLevel: 'S' },
       { typeRatings: ['A/B-737'] },
+      { typeRatings: ['S/B-737'] },
+      { certificateType: 'P', ratingCodes: ['F/INSTA'] },
       { typeRatings: ['B-737'], ratingCodes: ['INSTA'] },
       { ratingCodes: ['BASIC'] },
     ]) {
@@ -199,6 +207,24 @@ describe('credential resolution', () => {
       notice: expect.stringContaining('one call per alternative'),
     });
     for (const [call, recovery] of [
+      ...['Z/B-737', 'F/B-737', 'Y/B737'].map(
+        (code) =>
+          [
+            () => runToolContract(verifyCertificateTool, { ...verify, typeRatings: [code] }),
+            /typeRatings.*bare.*A, C, P, V, T, S/,
+          ] as const,
+      ),
+      ...['Z/INSTA', 'Y/INSTA'].map(
+        (code) =>
+          [
+            () => runToolContract(verifyCertificateTool, { ...verify, ratingCodes: [code] }),
+            /ratingCodes.*bare.*U, W/,
+          ] as const,
+      ),
+      [
+        () => runToolContract(searchInstructorsTool, { ...instructor, ratingCodes: ['Z/INSTA'] }),
+        /ratingCodes.*bare.*U, W/,
+      ],
       [
         () => runToolContract(verifyCertificateTool, { ...verify, typeRatings: ['TEST 5'] }),
         /topic type_ratings.*TEST-5.*TEST5/,
