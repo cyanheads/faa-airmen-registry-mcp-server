@@ -1,6 +1,6 @@
 # faa-airmen-registry-mcp-server - Directory Structure
 
-Generated on: 2026-12-10 14:28:43
+Generated on: 2026-12-20 01:51:23
 
 ```text
 faa-airmen-registry-mcp-server/
@@ -225,6 +225,7 @@ faa-airmen-registry-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 

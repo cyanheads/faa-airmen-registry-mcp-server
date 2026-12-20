@@ -7,12 +7,18 @@ A self-hosted server reads FAA airmen data from a local SQLite snapshot. The `fa
 | Command | What it does |
 |:---|:---|
 | `init` | Downloads the current FAA archive (about 57 MB) and builds a SQLite generation of about 1.75 GB; about 12 minutes in testing |
-| `refresh` | Builds the next generation beside the current one (another ~1.75 GB) and leaves old generations for housekeeping |
+| `refresh` | Imports a new generation beside the current one (another ~1.75 GB) when the archive, import policy or storage schema changes |
 | `verify` | Inspects the current generation's database and checks its row counts against the recorded metadata, listing any issues |
 | `status` | Reports the snapshot state, including how many superseded generations there are and their size |
 | `prune` | Deletes every generation `CURRENT` doesn't name, then prints what it removed and the bytes freed. Takes the writer lock and refuses unless the published snapshot is ready |
 
 Run them as `npx -y --package @cyanheads/faa-airmen-registry-mcp-server faa-airmen-registry-mirror <command>`, as `node --env-file=.env dist/cli/mirror.js <command>` from a clone (the CLI doesn't load `.env` itself), or as `bun dist/cli/mirror.js <command>` inside the Docker image with the snapshot volume mounted at `/data/airmen`.
+
+## Snapshot dates
+
+The CLI `status` command and `faa_airmen_list_reference` topic `mirror_status` show the FAA calendar in full provenance. `fileCreationDate` and `uploadDate` can differ. `nextUploadDate` is the schedule the FAA posted when the archive was downloaded. Each value is a calendar date (`YYYY-MM-DD`). Missing or unreadable dates are omitted individually.
+
+Dates first appear on a new import. A refresh with the same archive checksum, import policy and current storage schema keeps the original generation and its dates. Lookups stay offline. The scheduled date can pass without a new archive, so it does not change `ageDays` or `stale`.
 
 ## Disk
 
@@ -36,4 +42,4 @@ Street addresses are discarded before anything is stored. To keep city and ZIP, 
 
 ## Redaction
 
-Output redaction (`FAA_AIRMEN_REDACT_PII`) is on by default and applies at serving time only; it never changes what the snapshot imports. A personal local install that wants the full surface (medical lookups, partial-name and city/ZIP searches, city and ZIP in output) sets `FAA_AIRMEN_REDACT_PII=false` on the server.
+Output redaction (`FAA_AIRMEN_REDACT_PII`) is on by default and applies at serving time only; it never changes what the snapshot imports. A personal local install that wants the full surface (medical lookups and breakdowns, partial-name and city/ZIP searches, city and ZIP in output) sets `FAA_AIRMEN_REDACT_PII=false` on the server.

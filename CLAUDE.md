@@ -2,9 +2,9 @@
 
 **Server:** faa-airmen-registry-mcp-server
 **Version:** 0.4.0
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.26`
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.4.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -15,7 +15,7 @@
 
 - Hosted deployment keeps `FAA_AIRMEN_REDACT_PII=true`; personal local installs may opt out. Docker remains a supported deployment option.
 - Never persist or return street addresses. Discard street columns before persistence; city and ZIP output require explicit operator opt-in.
-- `FAA_AIRMEN_REDACT_PII` is on by default for every transport and applies at serving time only; it never changes what the mirror imports. While on, name-mode searches need both `lastName` and `firstName`, `nameMatch: "prefix"` and `city`/`zipCode` filters are refused, city and ZIP are omitted from output even with `FAA_AIRMEN_INCLUDE_LOCATION=true`, and `faa_airmen_check_medical_status` refuses every call. Refusals carry the reason `pii_redacted`, and every successful response carries `piiRedacted`. A personal local install that wants the full surface sets `FAA_AIRMEN_REDACT_PII=false`.
+- `FAA_AIRMEN_REDACT_PII` is on by default for every transport and applies at serving time only; it never changes what the mirror imports. While on, name-mode searches need both `lastName` and `firstName`, `nameMatch: "prefix"` and `city`/`zipCode` filters are refused, city and ZIP are omitted from output even with `FAA_AIRMEN_INCLUDE_LOCATION=true`, and `faa_airmen_check_medical_status` refuses every call. `faa_airmen_count_airmen` also refuses `includeMedicalBreakdown: true`. Refusals carry the reason `pii_redacted`, and every successful response carries `piiRedacted`. A personal local install that wants the full surface sets `FAA_AIRMEN_REDACT_PII=false`.
 - Medical fields are informational FAA snapshot records. Never infer medical fitness, current operational privileges, instructor currency, or Part 107 recurrent-training currency.
 - Register `firstName`, `lastName`, `uniqueId`, `city`, and `zipCode` as sensitive fields before `createApp()` so opt-in failure-payload logs redact them in both serving modes.
 - A missing airman is absent from the releasable snapshot, not evidence that a person is unlicensed.
@@ -61,7 +61,7 @@ The tool definitions live in `src/mcp-server/tools/definitions/`. Use `verify-ce
 
 Each handler calls `getAirmenRegistryService()`, passes `ctx` for cancellation, writes the returned enrichment with `ctx.enrich(result.enrichment)`, and returns `result.data`. Shared `formatResult` and the matching list/single trailer render every domain and enrichment value losslessly.
 
-`src/config/server-config.ts` maps `mirrorDir`, `includeLocation`, `redactPii`, and `staleAfterDays` through `parseEnvConfig` to `FAA_AIRMEN_MIRROR_DIR`, `FAA_AIRMEN_INCLUDE_LOCATION`, `FAA_AIRMEN_REDACT_PII`, and `FAA_AIRMEN_STALE_AFTER_DAYS`. Location accepts only `true`/`false` and defaults off; redaction defaults on and only `false` (any case, trimmed) turns it off, so no value fails startup; stale age is an integer 1–366, default 45. The mirror directory defaults to platform user-data storage. Parse the config in `setup()` so the framework loads `.env` and reports configuration failures in its startup banner. `FAA_AIRMEN_REFRESH_CRON` opts HTTP deployments into scheduled refresh.
+`src/config/server-config.ts` maps `mirrorDir`, `includeLocation`, `redactPii`, and `staleAfterDays` through `parseEnvConfig` to `FAA_AIRMEN_MIRROR_DIR`, `FAA_AIRMEN_INCLUDE_LOCATION`, `FAA_AIRMEN_REDACT_PII`, and `FAA_AIRMEN_STALE_AFTER_DAYS`. Location accepts only `true`/`false` and defaults off; redaction defaults on and only `false` (any case, trimmed) turns it off, so no value fails startup; stale age is an integer 1–366, default 45. The mirror directory defaults to platform user-data storage. Parse the config in `setup()` so the framework loads `.env` and reports configuration failures in its startup banner. `FAA_AIRMEN_REFRESH_CRON` opts HTTP deployments into scheduled refresh. `FAA_AIRMEN_CLAMP_LIMITS` maps to `clampLimits` and defaults to `true`. Setting it to `false` makes the 500-entry limit and 10,000 offset bounds strict.
 
 `createApp()` in `src/index.ts` sets bare `name` and `title`, declares `sessionMode: 'stateless'`, registers the registry tools, and initializes the service in `setup()` without opening or downloading a mirror. A meaningful `MCP_SESSION_MODE` environment value still overrides the declaration. No handler requests client input. The compiled `dist/cli/mirror.js` handles operator `init`, `refresh`, `verify`, `status`, and `prune`; `src/cli/mirror-command.ts` holds its dispatch, cancellation, and output.
 
