@@ -4,7 +4,11 @@
  */
 import { z } from '@cyanheads/mcp-ts-core';
 import { NAME_MATCHES, REFERENCE_TOPICS } from '@/services/airmen/contracts.js';
-import { INSTRUCTOR_RATING_MAP, UNIQUE_ID_SOURCE } from '@/services/airmen/reference.js';
+import {
+  INSTRUCTOR_DATE,
+  INSTRUCTOR_RATING_MAP,
+  UNIQUE_ID_SOURCE,
+} from '@/services/airmen/reference.js';
 
 type Defined<T> = { [K in keyof T]: Exclude<T[K], undefined> };
 
@@ -91,10 +95,7 @@ export const certificateSchema = z
       .describe('Source families contributing this certificate.'),
     type: codeSchema.describe('Certificate type.'),
     level: codeSchema.optional().describe('Certificate level, absent when blank in the source.'),
-    legacyExpireDateRaw: z
-      .string()
-      .optional()
-      .describe('Legacy source expiry field; does not establish instructor currency.'),
+    legacyExpireDateRaw: z.string().optional().describe(INSTRUCTOR_DATE),
     ratings: z.array(ratingSchema).describe('Every nonblank rating slot in source order.'),
     typeRatings: z
       .array(ratingSchema)
@@ -235,13 +236,13 @@ export const nameInput = {
     .string()
     .optional()
     .describe(
-      'LAST NAME, which may include a suffix; the default words match finds SMITH JR from SMITH. Use 1–60 visible characters, including a character other than periods or apostrophes. Blank means unset.',
+      'LAST NAME, which may include a suffix; the default words match finds SMITH JR from SMITH. Use 1–60 visible characters, with a nonempty comparison key after name folding. Blank means unset.',
     ),
   firstName: z
     .string()
     .optional()
     .describe(
-      'FIRST NAME, which usually includes middle names; the default words match finds JOHN ROBERT from JOHN. Use 1–60 visible characters, including a character other than periods or apostrophes. Blank means unset.',
+      'FIRST NAME, which usually includes middle names; the default words match finds JOHN ROBERT from JOHN. Use 1–60 visible characters, with a nonempty comparison key after name folding. Blank means unset.',
     ),
   state: z
     .string()
@@ -253,7 +254,7 @@ export const nameInput = {
     .string()
     .optional()
     .describe(
-      'Exact city, 1–60 visible characters; requires operator-enabled location access and is rejected while personal-data redaction is on. Blank means unset.',
+      'Whole city, 1–60 visible characters. Ignores accents, spaces and punctuation, expanding initial ST, STE, FT or MT before another word. Punctuation alone matches literally. Requires location access on and personal-data redaction off. Blank means unset.',
     ),
   zipCode: z
     .string()
@@ -269,7 +270,7 @@ export const nameInput = {
     .enum(NAME_MATCHES)
     .optional()
     .describe(
-      'Periods and apostrophes are ignored in every mode. words (default) matches the term as the whole field or at the start followed by a space. Hyphens and accents are preserved. exact matches the whole field. prefix matches from the beginning, including mid-word, and requires personal-data redaction off.',
+      'Every mode ignores periods, apostrophes and accents, treats commas as spaces and normalizes dashes to hyphens. Try AE, OE or UE separately for umlauts. words (default) matches whole leading words separated by spaces, never hyphens. exact matches the whole field. prefix matches from the beginning, including mid-word, and requires personal-data redaction off. An empty string is treated as omitted.',
     ),
 };
 const uniqueIdDescription = `Opaque FAA Unique ID from ${UNIQUE_ID_SOURCE}, A or C plus seven digits, for example A9999999; not a certificate number.`;
@@ -278,7 +279,7 @@ export const identityInput = {
   mode: z
     .enum(['id', 'name'])
     .describe(
-      'id requires uniqueId and forbids nonblank name/location fields and explicit nameMatch; name requires lastName, plus firstName while personal-data redaction is on, and forbids nonblank uniqueId.',
+      'id requires uniqueId and forbids nonblank name, location or nameMatch fields. name requires lastName, plus firstName while personal-data redaction is on, and forbids nonblank uniqueId.',
     ),
   uniqueId: z
     .string()
@@ -330,7 +331,7 @@ export const credentialInput = {
     .max(11)
     .optional()
     .describe(
-      'One to eleven type-rating designators. Equivalent forms collapse and all designators must occur on the same certificate.',
+      'One to eleven type-rating designators. Find a model with faa_airmen_list_reference topic type_ratings and choose an observed designator. Model names are never substituted. Equivalent forms collapse and all designators must occur on the same certificate.',
     ),
 };
 /** Bounded paging over complete people or reference entries. */

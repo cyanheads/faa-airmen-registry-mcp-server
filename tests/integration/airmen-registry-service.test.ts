@@ -308,7 +308,7 @@ const stateRule = {
 };
 /** Notice sentences as callers read them. */
 const limits =
-  'Snapshot presence and absence do not determine current certification, operating privileges, training currency, medical fitness, or eligibility; address-withheld airmen are omitted.';
+  'Snapshot presence and absence do not determine current certification, operating privileges, training currency, medical fitness, or eligibility. The FAA file holds only active certificates and omits airmen who withhold their address.';
 const locationOff = 'City and ZIP access is disabled by the operator.';
 const redactionNotice =
   'Personal-data redaction is on: city, ZIP, and medical fields are withheld, and name searches require both lastName and firstName.';
@@ -1519,10 +1519,82 @@ describe('offline FAA registry queries', () => {
     expect(JSON.stringify(result)).not.toContain('PRIVATE STREET');
   });
 
-  it('matches exact/prefix names literally with punctuation, accents and whole BASIC variants', async () => {
+  it('keeps city literals, nulls and whole BASIC variants distinct', async () => {
+    const registry = service(
+      true,
+      zipSource(
+        sourceFiles({
+          pilotBasic: [basicRow(undefined, { 5: '---' }), basicRow('A9999998', { 5: '' })],
+          nonpilotBasic: [basicRow(undefined, { 2: 'OTHER', 5: 'SAINT PAUL PARK' })],
+          pilotCert: [certificateRow(), certificateRow('A9999998')],
+        }),
+      ),
+    );
+    await registry.initialize();
+    const search = (city: string, lastName = 'FIXTURE') =>
+      registry.verifyCertificates({ mode: 'name', lastName, city });
+    const literal = await search('---');
+    expect(personIds(literal)).toEqual(['A9999999']);
+    expect(literal.enrichment.notice).not.toContain('letters or digits');
+    const miss = await search('...');
+    expect(personIds(miss)).toEqual([]);
+    expect(miss.enrichment.notice).toContain('enter city as written');
+    expect(personIds(await search('SAINT PAUL PARK'))).toEqual([]);
+    expect(personIds(await search('SAINT PAUL', 'OTHER'))).toEqual([]);
+    expect(personIds(await search('SAINT PAUL PARK', 'OTHER'))).toEqual(['A9999999']);
+  });
+
+  it('matches both names with folded cities on one BASIC variant across person searches', async () => {
+    const ids = ['A9999999', 'A9999998', 'A9999997'];
+    const registry = service(
+      true,
+      zipSource(
+        sourceFiles({
+          pilotBasic: [
+            person(ids[0]!, 'JOSE-LUIS', 'OFIXTURE JR', { 5: 'MT JULIET' }),
+            person(ids[1]!, 'JOSÉ-LUIS', "O'FIXTURE JR", { 5: 'MOUNT JULIET' }),
+            person(ids[2]!, 'JOSE-LUIS', 'OFIXTURE JR', { 5: 'MT JULIET', 7: '00001' }),
+          ],
+          nonpilotBasic: [person(ids[2]!, 'JOSE-LUIS', 'OFIXTURE JR', { 5: 'MT JULIET PARK' })],
+          pilotCert: ids.map((id) => certificateRow(id, true, { 3: 'F' })),
+          nonpilotCert: ids.map((id) => certificateRow(id, false, { 3: 'U', 4: '' })),
+        }),
+      ),
+    );
+    await registry.initialize();
+    for (const [nameMatch, firstName, lastName] of [
+      ['words', 'JOSÉ–LUIS', 'O’FIXTURE'],
+      ['exact', 'JOSÉ‑LUIS', 'O’FIXTURE,JR.'],
+      ['prefix', 'JOSÉ—L', 'O’FIX'],
+    ] as const) {
+      const input = {
+        nameMatch,
+        firstName,
+        lastName,
+        city: 'Mt-Júliet',
+        state: 'WA',
+        zipCode: '99999',
+      };
+      for (const result of [
+        await registry.verifyCertificates({ mode: 'name', ...input }),
+        await registry.verifyRemotePilot({ mode: 'name', ...input }),
+        await registry.searchInstructors(input),
+      ]) {
+        expect(personIds(result)).toEqual(['A9999998', 'A9999999']);
+        expect(result.enrichment.appliedFilters).toMatchObject({ ...input, city: 'MT-JÚLIET' });
+        expect(result.data.matches.map(({ airman }) => airman.city).sort()).toEqual([
+          'MOUNT JULIET',
+          'MT JULIET',
+        ]);
+      }
+    }
+  });
+
+  it('matches accents across whole BASIC variants and keeps literal wildcards', async () => {
     const registry = await populated();
     for (const input of [
       { lastName: " o'neil_% ", firstName: ' éva   m. ' },
+      { lastName: "O'NEIL_%", firstName: 'EVA M.' },
       { lastName: "O'NEIL_", nameMatch: 'prefix' as const },
       { lastName: 'IDENTITY', firstName: 'OTHER', state: 'or' },
     ]) {
@@ -1532,7 +1604,6 @@ describe('offline FAA registry queries', () => {
     for (const input of [
       { lastName: "O'NEIL" },
       { lastName: '%', nameMatch: 'prefix' as const },
-      { lastName: "O'NEIL_%", firstName: 'EVA M.' },
       { lastName: 'IDENTITY', firstName: 'ÉVA M.' },
     ]) {
       expect((await registry.verifyCertificates({ mode: 'name', ...input })).data.matches).toEqual(
@@ -1947,13 +2018,20 @@ describe('offline FAA registry queries', () => {
     });
   });
 
-  it('walks duplicate names with missing states and ordered type ratings beyond offset 10500', async () => {
-    const registry = serviceAt(directory, { redactPii: true });
-    await registry.initialize();
-    // Populate the tail directly to exercise SQLite paging without timing another large CSV import.
-    const db = await writableSnapshot(directory);
-    try {
-      db.exec(`
+  it.each([
+    'verify_certificate',
+    'search_instructors',
+    'verify_remote_pilot',
+    'list_reference',
+  ] as const)(
+    'walks duplicate names with missing states and ordered type ratings beyond offset 10500 on %s',
+    async (tool) => {
+      const registry = serviceAt(directory, { redactPii: true });
+      await registry.initialize();
+      // Populate the tail directly to exercise SQLite paging without timing another large CSV import.
+      const db = await writableSnapshot(directory);
+      try {
+        db.exec(`
         BEGIN;
         WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x WHERE n < 10502)
         INSERT INTO airmen SELECT 'A'||(1000000+n),'SYNTHETIC','PAGING','SYNTHETIC','PAGING',NULL,NULL,NULL,NULL,NULL,'["pilot","nonpilot"]' FROM x;
@@ -1963,18 +2041,20 @@ describe('offline FAA registry queries', () => {
         INSERT INTO ratings SELECT unique_id,'type_rating',1,unique_id,NULL,unique_id FROM airmen WHERE last_name='PAGING';
         COMMIT;
       `);
-    } finally {
-      db.close();
-    }
-    const expected = Array.from({ length: 10502 }, (_, i) => `A${1000001 + i}`);
-    const name = { firstName: 'SYNTHETIC', lastName: 'PAGING', limit: 500 };
-    const walks = [
-      (offset: number) => registry.verifyCertificates({ mode: 'name', ...name, offset }),
-      (offset: number) => registry.searchInstructors({ ...name, offset }),
-      (offset: number) => registry.verifyRemotePilot({ mode: 'name', ...name, offset }),
-      (offset: number) => registry.listReference({ topic: 'type_ratings', limit: 500, offset }),
-    ];
-    for (const read of walks) {
+      } finally {
+        db.close();
+      }
+      const expected = Array.from({ length: 10502 }, (_, i) => `A${1000001 + i}`);
+      const name = { firstName: 'SYNTHETIC', lastName: 'PAGING', limit: 500 };
+      const read = {
+        verify_certificate: (offset: number) =>
+          registry.verifyCertificates({ mode: 'name', ...name, offset }),
+        search_instructors: (offset: number) => registry.searchInstructors({ ...name, offset }),
+        verify_remote_pilot: (offset: number) =>
+          registry.verifyRemotePilot({ mode: 'name', ...name, offset }),
+        list_reference: (offset: number) =>
+          registry.listReference({ topic: 'type_ratings', limit: 500, offset }),
+      }[tool];
       const ids: string[] = [];
       for (let offset: number | null = 0; offset !== null; ) {
         const { data, enrichment }: Awaited<ReturnType<typeof read>> = await read(offset);
@@ -2001,8 +2081,8 @@ describe('offline FAA registry queries', () => {
         atPagingCap: false,
         notice: expect.stringContaining('past the available results'),
       });
-    }
-  });
+    },
+  );
 
   it('reports the offset cap using actual remaining people', async () => {
     const ids = ['A0010000', 'A0010001', 'A0010002'];
@@ -2514,7 +2594,7 @@ describe('zero-result notice routing by the filters sent', () => {
         `${limits} ${absence} ${firstName.trim() ? fewer : identifiersRoute}`,
       );
     }
-    for (const lastName of ['...', "'"])
+    for (const lastName of ['...', "'", ', ,', '\u0301'])
       expect(
         await rejection(() => service.verifyCertificates({ mode: 'name', lastName })),
       ).toMatchObject({ reason: 'invalid_identity' });

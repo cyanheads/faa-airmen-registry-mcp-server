@@ -4,6 +4,7 @@
  */
 import { validationError } from '@cyanheads/mcp-ts-core/errors';
 import { instructorAlternatives, isDocumentedCode, slotLevels } from './reference.js';
+import { foldDesignator, modelSuggestions } from './type-ratings.js';
 import type { SnapshotDatabase } from './types.js';
 
 /** A bare code matches any slot level. A qualified code matches only its slot level. */
@@ -105,7 +106,6 @@ export function resolveCredentials(
   if (!typeRatings.length) return credentials;
 
   const exact = db.prepare("SELECT 1 FROM ratings WHERE kind='type_rating' AND code=? LIMIT 1");
-  const fold = (code: string) => code.replace(/[ -]/g, '');
   let designators: { code: string }[] | undefined;
   const resolved = new Map<string, CodeFilter>();
   for (const filter of typeRatings) {
@@ -116,15 +116,21 @@ export function resolveCredentials(
           "SELECT DISTINCT code FROM ratings WHERE kind='type_rating' ORDER BY code",
         )
         .all();
-      const key = fold(code);
-      const matches = designators.filter((entry) => fold(entry.code) === key);
+      const key = foldDesignator(code);
+      const matches = designators.filter((entry) => foldDesignator(entry.code) === key);
       if (matches.length > 1)
         reject(
           'One or more typeRatings are ambiguous in this snapshot.',
           `${designatorRoute} Exact choices are ${matches.map((entry) => entry.code).join(', ')}.`,
         );
       const match = matches[0];
-      if (!match) reject('One or more typeRatings are absent from this snapshot.', designatorRoute);
+      if (!match) {
+        const suggestions = modelSuggestions(key, designators);
+        reject(
+          'One or more typeRatings are absent from this snapshot.',
+          suggestions ? `${designatorRoute} ${suggestions}` : designatorRoute,
+        );
+      }
       code = match.code;
     }
     const canonical = { ...filter, code };

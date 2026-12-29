@@ -421,6 +421,46 @@ describe('synthetic FAA mirror', () => {
     });
   });
 
+  it('keeps previously searchable spellings on existing schema 2 keys', async () => {
+    const bytes = zipSource(
+      sourceFiles({
+        pilotBasic: [basicRow(undefined, { 1: 'ÉVA', 2: 'ŁÓDŹ,JR' })],
+        nonpilotBasic: [basicRow(undefined, { 1: 'JOÉ', 2: ',LEADING' })],
+      }),
+    );
+    const service = new AirmenRegistryService(
+      { mirrorDir: directory, includeLocation: false, staleAfterDays: 45, redactPii: false },
+      { fetch: sourceFetch(bytes), clock: () => new Date('2026-10-20T00:00:00Z') },
+    );
+    await service.initialize();
+    const old = new Database(join(directory, await published(directory), 'mirror.sqlite'));
+    try {
+      old.exec(
+        'UPDATE identity_variants SET first_name_normalized=first_name,last_name_normalized=last_name',
+      );
+    } finally {
+      old.close();
+    }
+    for (const [nameMatch, firstName, lastName] of [
+      ['words', 'ÉVA', 'ŁÓDŹ,JR'],
+      ['prefix', 'É', 'ŁÓ'],
+      ['exact', 'ÉVA', 'ŁÓDŹ,JR'],
+      ['exact', 'JOÉ', ',LEADING'],
+    ] as const) {
+      const result = await service.verifyCertificates({
+        mode: 'name',
+        nameMatch,
+        firstName,
+        lastName,
+      });
+      expect(result.enrichment.totalCount).toBe(1);
+      expect(result.data.matches[0]?.airman).toMatchObject({
+        firstName: 'ÉVA',
+        lastName: 'ŁÓDŹ,JR',
+      });
+    }
+  });
+
   it('reads and verifies legacy name keys, then refreshes the same archive into an indexed generation without FTS', async () => {
     const bytes = zipSource(
       sourceFiles({
@@ -464,7 +504,7 @@ describe('synthetic FAA mirror', () => {
           lastName: "O'FIXTURE JR.",
         });
       }
-      expect((await search('exact', 'EVA QUINN', 'OFIXTURE JR')).data.matches).toEqual([]);
+      expect((await search('exact', 'EVA QUINN', 'OFIXTURE JR')).enrichment.totalCount).toBe(1);
       const leading = await service.verifyCertificates({
         mode: 'name',
         nameMatch: 'exact',
@@ -509,7 +549,7 @@ describe('synthetic FAA mirror', () => {
           "SELECT first_name_normalized,last_name_normalized FROM identity_variants WHERE origin='basic' AND family='pilot'",
         )
         .get(),
-    ).toEqual({ first_name_normalized: 'ÉVA QUINN', last_name_normalized: 'OFIXTURE JR' });
+    ).toEqual({ first_name_normalized: 'EVA QUINN', last_name_normalized: 'OFIXTURE JR' });
   });
 
   it('imports and keeps city and ZIP under personal-data redaction, which only serving withholds', async () => {

@@ -235,7 +235,7 @@ describe('FAA tool production contracts', () => {
     return (result.structuredContent as { notice: string }).notice;
   }
   const limits =
-    'Snapshot presence and absence do not determine current certification, operating privileges, training currency, medical fitness, or eligibility; address-withheld airmen are omitted.';
+    'Snapshot presence and absence do not determine current certification, operating privileges, training currency, medical fitness, or eligibility. The FAA file holds only active certificates and omits airmen who withhold their address.';
   const locationOff = 'City and ZIP access is disabled by the operator.';
   const quality =
     'A returned record contains an undocumented code or a malformed source date or rating; raw values are retained.';
@@ -276,22 +276,23 @@ describe('FAA tool production contracts', () => {
 
   it('registers the domain definitions in the production entry point', async () => {
     const entry = await readFile(new URL('../../src/index.ts', import.meta.url), 'utf8');
-    for (const definition of tools)
-      expect(entry).toContain(
-        definition.name === 'faa_airmen_verify_certificate'
-          ? 'verifyCertificateTool'
-          : definition.name === 'faa_airmen_get_type_ratings'
-            ? 'getTypeRatingsTool'
-            : definition.name === 'faa_airmen_check_medical_status'
-              ? 'checkMedicalStatusTool'
-              : definition.name === 'faa_airmen_search_instructors'
-                ? 'searchInstructorsTool'
-                : definition.name === 'faa_airmen_verify_remote_pilot'
-                  ? 'verifyRemotePilotTool'
-                  : definition.name === 'faa_airmen_list_reference'
-                    ? 'listReferenceTool'
-                    : 'countAirmenTool',
-      );
+    const registered = entry.match(/tools: \[([^\]]+)\]/u)?.[1];
+    assert.ok(registered, 'Expected the tools array in src/index.ts');
+    expect(
+      registered
+        .split(',')
+        .map((name) => name.trim())
+        .filter(Boolean),
+    ).toEqual([
+      'verifyCertificateTool',
+      'getTypeRatingsTool',
+      'checkMedicalStatusTool',
+      'searchInstructorsTool',
+      'verifyRemotePilotTool',
+      'listReferenceTool',
+      'countAirmenTool',
+      'getStatisticsTool',
+    ]);
     expect(entry).not.toContain('echoTool');
   });
   it('preserves prototype-named unknown source codes through ZIP, SQLite and both output surfaces', async () => {
@@ -503,6 +504,7 @@ describe('FAA tool production contracts', () => {
         faa_airmen_check_medical_status: { uniqueId: requiredId },
         faa_airmen_list_reference: {},
         faa_airmen_count_airmen: {},
+        faa_airmen_get_statistics: {},
       });
       // The service checks state against the USPS codes after uppercasing; the schema stays a bare string.
       for (const name of [
@@ -510,6 +512,7 @@ describe('FAA tool production contracts', () => {
         'faa_airmen_verify_remote_pilot',
         'faa_airmen_search_instructors',
         'faa_airmen_count_airmen',
+        'faa_airmen_get_statistics',
       ])
         expect(Object.keys(properties[name]?.state ?? {}).sort()).toEqual(['description', 'type']);
       for (const name of [
@@ -517,6 +520,7 @@ describe('FAA tool production contracts', () => {
         'faa_airmen_verify_remote_pilot',
         'faa_airmen_search_instructors',
         'faa_airmen_list_reference',
+        'faa_airmen_get_statistics',
       ]) {
         for (const key of ['limit', 'offset'])
           expect(properties[name]?.[key]?.maximum ?? Number.MAX_SAFE_INTEGER).toBe(
@@ -804,9 +808,98 @@ describe('FAA tool production contracts', () => {
     expect(JSON.stringify(idMode.content)).toContain(
       'In mode id send uniqueId without name, location, or nameMatch fields; to search by name, use mode name without uniqueId.',
     );
-    const unknown = await runToolContract(tools[0], { ...name, nameMatch: 'WORDS' as 'words' });
+    const verify: Parameters<typeof runToolContract>[0] = tools[0];
+    const unknown = await runToolContract(verify, { ...name, nameMatch: 'contains' });
     expect(unknown.isError).toBe(true);
     expect(unknown.structuredContent).toMatchObject({ error: { code: -32602 } });
+  });
+  it('treats empty optional selectors as omitted and keeps required and unknown choices strict', async () => {
+    await clean().initialize();
+    const [verify, , , instructors, remote, reference, count] = tools;
+    const name = { firstName: 'Synthetic', lastName: 'Fixture' };
+    const byName = { mode: 'name', ...name };
+    const id = { mode: 'id', uniqueId: 'A9999999' };
+    const same = async (
+      definition: Parameters<typeof runToolContract>[0],
+      input: Record<string, unknown>,
+      extra: Record<string, string>,
+    ) => {
+      const expected = await runToolContract(definition, input);
+      const actual = await runToolContract(definition, { ...input, ...extra });
+      parity(expected);
+      parity(actual);
+      expect(actual.structuredContent).toEqual(expected.structuredContent);
+    };
+    for (const tool of [verify, remote]) {
+      await same(tool, byName, { nameMatch: '', city: '', zipCode: '', state: '', uniqueId: '' });
+      await same(tool, id, { nameMatch: '' });
+      await same(tool, byName, { nameMatch: 'WORDS' });
+    }
+    await same(verify, id, { certificateType: '', certificateLevel: '' });
+    await same(reference, { topic: 'ratings' }, { filter: '' });
+    await same(instructors, name, { nameMatch: '' });
+    await same(instructors, name, { instructorType: '' });
+    await same(instructors, name, { instructorType: '', nameMatch: '' });
+    const invalid: [Parameters<typeof runToolContract>[0], Record<string, unknown>][] = [
+      [verify, { ...name, mode: '' }],
+      [remote, { ...name, mode: '' }],
+      [instructors, { ...name, instructorType: 'unknown' }],
+      [reference, { topic: '' }],
+      [count, { groupBy: '' }],
+    ];
+    for (const [tool, input] of invalid) {
+      const result = await runToolContract(tool, input);
+      expect(result.structuredContent).toMatchObject({
+        error: { code: -32602, data: { reason: 'invalid_arguments' } },
+      });
+      expect(JSON.stringify(result.content)).toContain('invalid_arguments');
+    }
+  });
+  it('reports the instructor date as published without deciding present privileges', async () => {
+    const files = sourceFiles({
+      pilotCert: [
+        certificateRow(undefined, true, { 3: 'F', 4: '', 5: '09302026' }),
+        certificateRow(undefined, true, { 3: 'P' }),
+      ],
+    });
+    await initAirmenRegistryService(
+      { mirrorDir: directory, includeLocation: false, staleAfterDays: 45, redactPii: true },
+      { fetch: sourceFetch(zipSource(files)), clock: () => new Date('2026-10-20T00:00:00Z') },
+    ).initialize();
+    const result = await runToolContract(tools[3], { lastName: 'Fixture', firstName: 'Synthetic' });
+    parity(result);
+    expect(result.structuredContent).toMatchObject({
+      matches: [{ instructorCertificates: [{ legacyExpireDateRaw: '09302026' }] }],
+    });
+    const ref = await runToolContract(tools[5], {
+      topic: 'certificate_types',
+      filter: 'instructor',
+    });
+    parity(ref);
+    const entries = renderedResult(ref.content).entries as {
+      code: string;
+      guidance: string;
+      sourceUrls: string[];
+    }[];
+    const flight = entries.find((entry) => entry.code === 'F');
+    expect(flight?.guidance).toContain('December 1, 2024');
+    expect(flight?.guidance).toContain('61.197');
+    expect(flight?.guidance).toContain('recent experience');
+    expect(flight?.sourceUrls).toContain('https://amsrvs.registry.faa.gov/airmeninquiry/');
+    expect(entries.find((entry) => entry.code === 'G')?.guidance).not.toContain('61.197');
+  });
+  it('explains both omissions on a miss and in the offline identifier reference', async () => {
+    await clean().initialize();
+    const miss = noticeOf(
+      await runToolContract(tools[3], { lastName: 'ABSENT', firstName: 'NOBODY' }),
+    );
+    const ref = await runToolContract(tools[5], { topic: 'identifiers' });
+    parity(ref);
+    for (const text of [miss, JSON.stringify(ref.structuredContent)]) {
+      expect(text).toContain('only active certificates');
+      expect(text).toContain('withhold their address');
+    }
+    expect(miss).toContain('does not establish that a person is uncertificated');
   });
   it('preserves missing optional branches, empty/past-end paging and static provenance null', async () => {
     await init().initialize();

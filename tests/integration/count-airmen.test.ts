@@ -204,6 +204,79 @@ describe('faa_airmen_count_airmen', () => {
     },
   );
 
+  it.each([true, false])(
+    'groups primary countries with redaction %s and routes annual questions separately',
+    async (redactPii) => {
+      await init(redactPii).initialize();
+      const result = await success({ groupBy: 'country' });
+      expect(result).toMatchObject({
+        groupBy: 'country',
+        groups: [
+          { code: 'AUSTRALIA', count: 1 },
+          { code: 'CANADA', count: 1 },
+          { code: 'USA', count: 6 },
+        ],
+        noCountry: 0,
+        totalCount: 8,
+        piiRedacted: redactPii,
+        appliedFilters: { groupBy: 'country' },
+        notice: expect.stringContaining('faa_airmen_get_statistics'),
+      });
+      expect(result).not.toHaveProperty('noState');
+      expect(result).not.toHaveProperty('noRegion');
+      expect(await success({ groupBy: 'country', state: 'WA' })).toMatchObject({
+        groups: [],
+        noCountry: 0,
+        totalCount: 0,
+      });
+      expect(
+        await success({
+          groupBy: 'country',
+          state: 'FL',
+          certificateType: 'P',
+          certificateLevel: 'A',
+          typeRatings: ['C/B737'],
+        }),
+      ).toMatchObject({
+        groups: [{ code: 'USA', count: 1 }],
+        noCountry: 0,
+        totalCount: 1,
+      });
+    },
+  );
+
+  it('keeps historical and clipped country text distinct and reconciles the blank cohort', async () => {
+    const labels = ['BURMA', 'MYANMAR', 'UNITED ARAB EMIRAT', '', 'BURMA'];
+    const files = sourceFiles({
+      pilotBasic: labels.map((label, i) =>
+        basicRow(ids[i], { 6: '', 8: label, 10: i === 0 ? '3' : '' }),
+      ),
+      pilotCert: labels.map((_, i) => certificateRow(ids[i])),
+      nonpilotBasic: [basicRow(ids[0], { 8: 'CANADA' })],
+      nonpilotCert: [certificateRow(ids[0], false, { 3: 'G', 4: '' })],
+    });
+    await initAirmenRegistryService(
+      { mirrorDir: directory, includeLocation: false, staleAfterDays: 45, redactPii: false },
+      { fetch: sourceFetch(zipSource(files)), clock: () => new Date('2026-10-20T00:00:00Z') },
+    ).initialize();
+    expect(await success({ groupBy: 'country', includeMedicalBreakdown: true })).toMatchObject({
+      groups: [
+        { code: 'BURMA', count: 2 },
+        { code: 'MYANMAR', count: 1 },
+        { code: 'UNITED ARAB EMIRAT', count: 1 },
+      ],
+      medicalBreakdown: [
+        { code: null, count: 1 },
+        { code: 'BURMA', count: 1 },
+        { code: 'BURMA', count: 1, medicalClass: { code: '3' } },
+        { code: 'MYANMAR', count: 1 },
+        { code: 'UNITED ARAB EMIRAT', count: 1 },
+      ],
+      noCountry: 1,
+      totalCount: 5,
+    });
+  });
+
   it('counts one person for multiple qualifying certificates and keeps linked credentials together', async () => {
     await init().initialize();
     const filter = {
@@ -277,7 +350,12 @@ describe('faa_airmen_count_airmen', () => {
       'invalid_filter',
       'two-letter USPS',
     );
-    expect((await call({ groupBy: 'country' })).isError).toBe(true);
+    await expectError(call({ groupBy: 'continent' }), 'invalid_arguments', 'groupBy');
+    await expectError(
+      call({ groupBy: 'country', includeMedicalBreakdown: true }),
+      'pii_redacted',
+      'omit includeMedicalBreakdown',
+    );
     expect((await call({ groupBy: 'region', offset: 10000 })).isError).toBe(true);
     await writeFile(join(directory, 'CURRENT'), 'unreadable', 'utf8');
     await expectError(call({ groupBy: 'state' }), 'mirror_unavailable', 'topic mirror_status');

@@ -23,6 +23,7 @@ import {
   type CountData,
   type CountInput,
   type CredentialInput,
+  GEOGRAPHIES,
   type Identity,
   type IdentityInput,
   type InstructorInput,
@@ -54,17 +55,17 @@ import {
   type Where,
 } from './credential-filters.js';
 import {
+  foldCity,
   foldName,
   isMalformedSlot,
   MONTH_DAY_YEAR,
   MONTH_YEAR,
-  NAME_PUNCTUATION,
   normalizeName,
-  SCHEMA_VERSION,
   UNIQUE_ID,
   YEAR_MONTH_DAY,
 } from './importer.js';
 import { MirrorError } from './mirror-error.js';
+import { namePredicate } from './name-predicate.js';
 import {
   certificateTypeFor,
   describeCode,
@@ -77,6 +78,7 @@ import {
   staticReference,
   UNIQUE_ID_SOURCE,
 } from './reference.js';
+import { matchesReference, typeRatingEntry } from './type-ratings.js';
 import type {
   Provenance,
   RefreshState,
@@ -86,7 +88,7 @@ import type {
 } from './types.js';
 
 const limits =
-  'Snapshot presence and absence do not determine current certification, operating privileges, training currency, medical fitness, or eligibility; address-withheld airmen are omitted.';
+  'Snapshot presence and absence do not determine current certification, operating privileges, training currency, medical fitness, or eligibility. The FAA file holds only active certificates and omits airmen who withhold their address.';
 const medicalDisclaimer =
   'FAA medical fields are informational and are not authoritative evidence of medical certification, fitness, or eligibility to operate.';
 const noPerson =
@@ -148,8 +150,8 @@ const fieldRules = {
   },
   groupBy: {
     reason: 'invalid_filter',
-    expected: 'state or region',
-    hint: 'Send groupBy as state or region to choose the geography axis.',
+    expected: 'state, region, or country',
+    hint: 'Send groupBy as state, region, or country to choose the geography axis.',
   },
   city: {
     reason: 'invalid_filter',
@@ -264,7 +266,7 @@ function id(value: string | undefined) {
   return normalized;
 }
 /** Only effective values reach SQL and appliedFilters. */
-function paging(input: Paging, config: ServerConfig, serving?: Serving) {
+export function paging(input: Paging, config: ServerConfig, serving?: Serving) {
   const limit = input.limit ?? 10,
     offset = input.offset ?? 0;
   const strict = config.clampLimits === false;
@@ -369,7 +371,11 @@ function names(input: NameInput, serving: Serving): NormalizedName {
     ['firstName', firstName],
   ] as const) {
     if (term && !foldName(term))
-      invalid(field, serving, 'nonempty after removing periods and apostrophes');
+      invalid(
+        field,
+        serving,
+        'nonempty after folding periods, apostrophes, commas and combining marks',
+      );
   }
   const state = stateCode(input.state, serving),
     city = text(input.city, 'city', { serving }),
@@ -507,29 +513,7 @@ function matchesFilter(rating: Rating, filter: CodeFilter): boolean {
     rating.code === filter.code && (filter.level === undefined || rating.levelCode === filter.level)
   );
 }
-/**
- * A legacy key can fold to the requested first character only if it starts with that character
- * or with removable punctuation. Use the old BINARY index to exclude the other keys.
- */
-function legacyNameCandidates(column: string, first: number): Where {
-  const bindings: string[] = [];
-  const ranges = [
-    first,
-    ...Array.from(NAME_PUNCTUATION, (character) => character.charCodeAt(0)),
-  ].map((point) => {
-    bindings.push(String.fromCodePoint(point));
-    if (point === 0x10ffff) return `${column}>=?`;
-    bindings.push(String.fromCodePoint(point === 0xd7ff ? 0xe000 : point + 1));
-    return `(${column}>=? AND ${column}<?)`;
-  });
-  return { sql: `(${ranges.join(' OR ')})`, bindings };
-}
-/**
- * Equalities and BINARY index ranges over normalized names, so `%`, `_`, and `\` stay literal. A
- * whole-word range `TERM ` to `TERM!` holds exactly the values continuing with a space (U+0020 is
- * followed by U+0021). A prefix range ends before the term followed by U+10FFFF, the highest code
- * point; only a continuation that itself starts with that noncharacter falls outside it.
- */
+/** All identity predicates must match the same BASIC variant. */
 function identityWhere(value: Selector | NormalizedName, schemaVersion: number): Where {
   if ('uniqueId' in value) return { sql: 'a.unique_id=?', bindings: [value.uniqueId] };
   const clauses = ["v.origin='basic'"],
@@ -540,37 +524,17 @@ function identityWhere(value: Selector | NormalizedName, schemaVersion: number):
   ] as const) {
     const name = value[key];
     if (!name) continue;
-    const term = foldName(name);
-    let column: string = stored;
-    if (schemaVersion !== SCHEMA_VERSION) {
-      // Lone surrogate input is encoded as U+FFFD by SQLite bindings. Leave those rare terms to
-      // the folded predicate directly rather than inferring a BINARY range from their JS value.
-      const first = term.codePointAt(0);
-      if (first !== undefined && term.isWellFormed()) {
-        const candidates = legacyNameCandidates(stored, first);
-        clauses.push(candidates.sql);
-        bindings.push(...candidates.bindings);
-      }
-      column = `faa_fold_name(${stored})`;
-    }
-    if (value.nameMatch === 'exact') {
-      clauses.push(`${column}=?`);
-      bindings.push(term);
-    } else if (value.nameMatch === 'prefix') {
-      clauses.push(`${column}>=? AND ${column}<?`);
-      bindings.push(term, `${term}\u{10FFFF}`);
-    } else {
-      clauses.push(`(${column}=? OR (${column}>=? AND ${column}<?))`);
-      bindings.push(term, `${term} `, `${term}!`);
-    }
+    const condition = namePredicate(stored, name, value.nameMatch, schemaVersion);
+    clauses.push(condition.sql);
+    bindings.push(...condition.bindings);
   }
   if (value.state) {
     clauses.push('v.state=?');
     bindings.push(value.state);
   }
   if (value.city) {
-    clauses.push('UPPER(v.city)=?');
-    bindings.push(value.city);
+    clauses.push('faa_fold_city(v.city)=?');
+    bindings.push(foldCity(value.city));
   }
   if (value.zipCode) {
     if (value.zipCode.length === 5) {
@@ -935,13 +899,13 @@ function single(
   };
 }
 /** Describe the complete entries returned and the next reachable offset. */
-function pageEnrichment(
+export function pageEnrichment(
   returnedCount: number,
   total: number,
   page: ReturnType<typeof paging>,
   enrichment: SingleEnrichment,
   empty: string,
-  tool: PersonTool | 'faa_airmen_list_reference',
+  tool: PersonTool | 'faa_airmen_list_reference' | 'faa_airmen_get_statistics',
   ctx?: Context,
 ): ListEnrichment {
   ctx?.signal.throwIfAborted();
@@ -1226,7 +1190,7 @@ export class AirmenRegistryService {
         `For geography totals, omit includeMedicalBreakdown or set it to false; ${operatorOff} for medical counts.`,
       );
     keys(input, ['groupBy', 'state', 'includeMedicalBreakdown', ...CREDENTIAL_FILTERS]);
-    if (groupBy !== 'state' && groupBy !== 'region') invalid('groupBy');
+    if (!GEOGRAPHIES.includes(groupBy)) invalid('groupBy');
     const state = stateCode(input.state);
     const filters = normalizedCredentials(input, this.serving);
     return this.read(
@@ -1238,14 +1202,15 @@ export class AirmenRegistryService {
           flightRetry(filters.types[0], filters.level !== undefined),
         );
         const credential = certificateWhere(resolved.types, resolved);
-        const states = [...STATE_CODES];
-        /** A foreign province can share a USPS abbreviation. The FAA records USPS addresses as USA. */
-        const group =
-          groupBy === 'region'
-            ? "NULLIF(a.region,'')"
-            : state
-              ? 'a.state'
-              : `CASE WHEN a.country='USA' AND a.state IN (${states.map(() => '?').join(',')}) THEN a.state END`;
+        const states = groupBy === 'state' && !state ? [...STATE_CODES] : [];
+        // A foreign province can share a USPS abbreviation. A state filter already checks USA.
+        const group = {
+          country: "NULLIF(a.country,'')",
+          region: "NULLIF(a.region,'')",
+          state: states.length
+            ? `CASE WHEN a.country='USA' AND a.state IN (${states.map(() => '?').join(',')}) THEN a.state END`
+            : 'a.state',
+        }[groupBy];
         const clauses = [
           ...(state ? ["a.country='USA' AND a.state=?"] : []),
           ...(credential.sql
@@ -1255,11 +1220,7 @@ export class AirmenRegistryService {
             : []),
         ];
         const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
-        const bindings = [
-          ...(groupBy === 'state' && !state ? states : []),
-          ...(state ? [state] : []),
-          ...credential.bindings,
-        ];
+        const bindings = [...states, ...(state ? [state] : []), ...credential.bindings];
         type Bucket = { code: string | null; count: number };
         let medicalBreakdown: MedicalCohort[] | undefined;
         if (includeMedicalBreakdown) {
@@ -1319,7 +1280,9 @@ export class AirmenRegistryService {
             totalCount,
             ...(groupBy === 'state'
               ? { groupBy, noState: missing }
-              : { groupBy, noRegion: missing }),
+              : groupBy === 'region'
+                ? { groupBy, noRegion: missing }
+                : { groupBy, noCountry: missing }),
           },
           enrichment: single(
             provenance,
@@ -1329,6 +1292,7 @@ export class AirmenRegistryService {
               totalCount
                 ? ''
                 : 'No primary BASIC identity matched these filters in the releasable snapshot.',
+              'For published annual totals, use faa_airmen_get_statistics. Its dates and population definitions differ from this snapshot.',
               medicalBreakdown ? medicalDisclaimer : '',
             ]
               .filter(Boolean)
@@ -1548,10 +1512,7 @@ export class AirmenRegistryService {
       mirrorStatus?: ReferenceData['mirrorStatus'],
     ): QueryResult<ReferenceData, ListEnrichment> => {
       const filtered = entries
-        .filter(
-          (entry) =>
-            !filter || `${entry.code} ${entry.description ?? ''}`.toUpperCase().includes(filter),
-        )
+        .filter((entry) => !filter || matchesReference(entry, filter))
         .sort(
           (a, b) =>
             a.code.localeCompare(b.code) ||
@@ -1586,7 +1547,7 @@ export class AirmenRegistryService {
                 "SELECT DISTINCT code FROM ratings WHERE kind='type_rating' ORDER BY code",
               )
               .all()
-              .map((row) => ({ code: row.code, sourceUrls: [FAA_SOURCE_URL] })),
+              .map((row) => typeRatingEntry(row.code)),
             lease.provenance,
           ),
         ctx,

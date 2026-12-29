@@ -96,13 +96,47 @@ export function normalizeName(value: string): string {
   return value.trim().replace(/\s+/gu, ' ').toUpperCase();
 }
 
-/** Period and apostrophe spellings ignored by name lookups. */
-export const NAME_PUNCTUATION = ".'‘’ʼ";
-const namePunctuation = new RegExp(`[${NAME_PUNCTUATION}]`, 'gu');
+const cityInitials = new Map([
+  ['ST', 'SAINT'],
+  ['STE', 'SAINTE'],
+  ['FT', 'FORT'],
+  ['MT', 'MOUNT'],
+]);
 
-/** Lookup key for a person name, leaving hyphens, accents, and whole-word spaces intact. */
+/** Fold the non-ASCII spellings absent from FAA comparison keys. */
+function foldLetters(value: string): string {
+  if (!/[^\p{ASCII}]/u.test(value)) return value;
+  return value
+    .replace(/\p{M}/gu, '')
+    .normalize('NFKD')
+    .replace(/\p{M}/gu, '')
+    .toUpperCase()
+    .replaceAll('Ø', 'O')
+    .replaceAll('Ł', 'L')
+    .replace(/[ĐÐ]/gu, 'D')
+    .replaceAll('Æ', 'AE')
+    .replaceAll('Œ', 'OE')
+    .replaceAll('Þ', 'TH')
+    .replace(/[‐-―−]/gu, '-');
+}
+
+/** The original schema 2 spelling remains searchable in generations with accented source keys. */
+export function previousNameKey(value: string): string {
+  return normalizeName(value.replace(/[.'‘’ʼ]/gu, ''));
+}
+
+/** Preserve hyphens and slashes within words. A suffix comma separates words. */
 export function foldName(value: string): string {
-  return normalizeName(value.replace(namePunctuation, ''));
+  return previousNameKey(foldLetters(value).replaceAll(',', ' '));
+}
+
+/** Whole-city comparison, with literal matching when no letters or digits remain. */
+export function foldCity(value: string): string {
+  const words = foldLetters(value).toUpperCase().replace(/[.-]/gu, ' ').trim().split(/\s+/u);
+  const expansion = words[0] && cityInitials.get(words[0]);
+  if (expansion && words.some((word, i) => i > 0 && /[\p{L}\p{N}]/u.test(word)))
+    words[0] = expansion;
+  return words.join('').replace(/[^\p{L}\p{N}]/gu, '') || normalizeName(value);
 }
 
 const DDL = [

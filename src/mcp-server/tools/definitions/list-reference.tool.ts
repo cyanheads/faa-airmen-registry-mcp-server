@@ -14,10 +14,10 @@ import {
   topicSchema,
 } from '../schemas.js';
 
-/** Read FAA certificate and rating codes, observed aircraft type designators, identity guidance, medical guidance, or local mirror status. Use these references to construct lookup filters and interpret snapshot limits. Static topics work before mirror initialization. */
+/** Read FAA vocabulary, sourced civil aircraft models, guidance or mirror status. */
 export const listReferenceTool = tool('faa_airmen_list_reference', {
   description:
-    'Read FAA certificate and rating codes, observed aircraft type designators, identity guidance, medical guidance, or local mirror status. Use these references to construct lookup filters and interpret snapshot limits. Static topics work before mirror initialization.',
+    'Read FAA certificate and rating codes, identity or medical guidance, or local mirror status. Search type_ratings by civil model (such as MD-88) to find observed designators for typeRatings. Check the holder and conditions when several ratings match. Models are available only where the FAA table covers the designator. Static topics work before mirror initialization.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   input: z
     .object({
@@ -26,7 +26,7 @@ export const listReferenceTool = tool('faa_airmen_list_reference', {
         .string()
         .optional()
         .describe(
-          'Literal case-insensitive substring over code and description, 1–80 normalized characters; vocabulary topics only. Blank means unset.',
+          'Case-insensitive substring across code and description. Also matches each field ignoring spaces and hyphens unless the filter contains only separators. Vocabulary topics only, 1–80 normalized characters. Blank means unset.',
         ),
       ...pagingInput,
     })

@@ -11,14 +11,17 @@ import type { Code, ReferenceEntry, ReferenceTopic } from './contracts.js';
  */
 export const FAA_SOURCE_URL =
   'https://www.faa.gov/licenses_certificates/airmen_certification/releasable_airmen_download';
-const iacra = 'https://iacra.faa.gov/IACRA/newsevents.aspx';
+const inquiry = 'https://amsrvs.registry.faa.gov/airmeninquiry/';
+/** EXPIRE DATE lacks the issue date needed to select the applicable rule. */
+export const INSTRUCTOR_DATE =
+  'Flight instructor (F) EXPIRE DATE (MMDDYYYY) marks the end of the 24-calendar-month recent experience period under 14 CFR 61.197 for certificates issued on or after December 1, 2024, or expiration for earlier certificates. The file omits issue dates. A past date may have been superseded. Confirm current status in FAA Airmen Inquiry.';
 const part61 =
   'https://www.ecfr.gov/current/title-14/chapter-I/subchapter-D/part-61/subpart-A/section-61.5';
 const part107 = [
   'https://www.ecfr.gov/current/title-14/chapter-I/subchapter-F/part-107/subpart-B/section-107.12',
   'https://www.ecfr.gov/current/title-14/chapter-I/subchapter-F/part-107/subpart-A/section-107.3',
 ];
-const revisionDate = '2026-10-20';
+const revisionDate = '2026-12-28';
 const revision = `FAA HelpComm, January 2020; packaged reference revision ${revisionDate}.`;
 const packaged = `Packaged reference revision ${revisionDate}.`;
 const types: Record<string, string> = {
@@ -255,11 +258,16 @@ export function staticReference(topic: ReferenceTopic, redacted = false): Refere
     return Object.entries(types).map(([code, description]) => ({
       code,
       description,
-      guidance:
+      guidance: code === 'F' ? `${revision} ${INSTRUCTOR_DATE}` : revision,
+      sourceUrls:
         code === 'F'
-          ? `${revision} CFI certificates no longer expire under the December 2, 2024 rule; recent-experience requirements remain separate. Legacy expiry fields do not establish currency.`
-          : revision,
-      sourceUrls: code === 'F' ? [FAA_SOURCE_URL, iacra] : [FAA_SOURCE_URL],
+          ? [
+              FAA_SOURCE_URL,
+              inquiry,
+              'https://www.ecfr.gov/current/title-14/section-61.19',
+              'https://www.ecfr.gov/current/title-14/section-61.197',
+            ]
+          : [FAA_SOURCE_URL],
     }));
   if (topic === 'certificate_levels')
     return Object.entries(levels).flatMap(([certificateType, values]) =>
@@ -286,7 +294,7 @@ export function staticReference(topic: ReferenceTopic, redacted = false): Refere
     return [
       {
         code: 'identifiers',
-        guidance: `${revision} Unique IDs are opaque A or C plus seven digits, preserving leading zeros; they are not certificate numbers. Resolve names with faa_airmen_verify_certificate mode name; collisions remain separate people. FIRST NAME includes middle names and LAST NAME may include suffixes. Name searches ignore periods and apostrophes, preserve hyphens and accents, and return the source spelling. The default words mode matches whole leading words, so JOHN finds JOHN ROBERT and SMITH finds SMITH JR. Only a space separates words. nameMatch exact compares the whole field; prefix matches from its beginning, mid-word included. Address-withheld airmen are omitted, so absence does not establish lack of certification. City and ZIP require operator opt-in. Five digits match a ZIP with or without an extension, while ZIP+4 matches the exact extension with or without a hyphen. Street addresses are never stored. Initialize offline data with faa-airmen-registry-mirror init and replace it with faa-airmen-registry-mirror refresh.${redacted ? ` ${redactedIdentifiers}` : ''}`,
+        guidance: `${revision} Unique IDs are opaque A or C plus seven digits, preserving leading zeros; they are not certificate numbers. Resolve names with faa_airmen_verify_certificate mode name; collisions remain separate people. FIRST NAME includes middle names and LAST NAME may include suffixes. Name matching ignores periods, apostrophes and accents, treats commas as spaces and normalizes dash variants to hyphens. Try AE, OE or UE separately for umlauts. Results preserve source spelling. The default words mode matches whole leading words, so JOHN finds JOHN ROBERT and SMITH finds SMITH JR. Only a space separates words. nameMatch exact compares the whole field; prefix matches from its beginning, mid-word included. The FAA file holds only active certificates and omits airmen who withhold their address. Absence does not establish lack of certification. City and ZIP require operator opt-in. City matches the whole name, folding accents, spacing, punctuation and an initial ST, STE, FT or MT before another word. Five digits match a ZIP with or without an extension, while ZIP+4 matches the exact extension with or without a hyphen. Street addresses are never stored. Initialize offline data with faa-airmen-registry-mirror init and replace it with faa-airmen-registry-mirror refresh.${redacted ? ` ${redactedIdentifiers}` : ''}`,
         sourceUrls: [FAA_SOURCE_URL],
       },
     ];

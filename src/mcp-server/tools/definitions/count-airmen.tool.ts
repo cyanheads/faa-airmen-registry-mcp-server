@@ -5,6 +5,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getAirmenRegistryService } from '@/services/airmen/airmen-registry-service.js';
+import { GEOGRAPHIES } from '@/services/airmen/contracts.js';
 import { formatResult, singleTrailer } from '../render.js';
 import {
   credentialInput,
@@ -17,14 +18,14 @@ import {
 /** Count distinct airmen without submitting an identity or receiving personal records. */
 export const countAirmenTool = tool('faa_airmen_count_airmen', {
   description:
-    'Count distinct airmen in the local releasable FAA snapshot by primary address state or stored FAA region. Use optional state and credential filters to narrow the population. All credential filters must match one certificate. Both redaction modes return exact counts, including a separate count for missing geography on the selected axis. The FAA omits airmen who withheld their addresses from release.',
+    'Count distinct airmen in the local releasable FAA snapshot by primary address state, FAA region, or country. Filter by state or credentials that all match one certificate. Both redaction modes include a separate count for missing geography. The file holds only active certificates and omits airmen who withhold their address. For published annual totals across the FAA population, use faa_airmen_get_statistics.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   input: z
     .object({
       groupBy: z
-        .enum(['state', 'region'])
+        .enum(GEOGRAPHIES)
         .describe(
-          'Group by primary USPS state code or the FAA region recorded on the primary address.',
+          'Group by primary USPS state code, stored FAA region or country. Country keeps the FAA text, including historical names and abbreviations.',
         ),
       state: nameInput.state.describe(
         'Filter by primary USPS state, territory, freely associated state, or military code. Foreign provinces do not match.',
@@ -39,12 +40,14 @@ export const countAirmenTool = tool('faa_airmen_count_airmen', {
     })
     .strict(),
   output: z.object({
-    groupBy: z.enum(['state', 'region']).describe('Geography axis of this result.'),
+    groupBy: z.enum(GEOGRAPHIES).describe('Geography axis of this result.'),
     groups: z
       .array(
         z
           .object({
-            code: z.string().describe('USPS state code or FAA region code.'),
+            code: z
+              .string()
+              .describe('USPS state code, FAA region code or country text as recorded.'),
             count: z
               .number()
               .int()
@@ -61,7 +64,9 @@ export const countAirmenTool = tool('faa_airmen_count_airmen', {
             code: z
               .string()
               .nullable()
-              .describe('Geography code, or null for noState or noRegion.'),
+              .describe(
+                'State code, region code or country text, or null for noState, noRegion or noCountry.',
+              ),
             medicalClass: medicalRecordSchema.shape.medicalClass,
             medicalDate: z.boolean().describe('A medical date is reported.'),
             medicalExpireDate: z.boolean().describe('A medical expiry date is reported.'),
@@ -92,6 +97,12 @@ export const countAirmenTool = tool('faa_airmen_count_airmen', {
       .nonnegative()
       .optional()
       .describe('Airmen with a blank primary FAA region. Present when grouping by region.'),
+    noCountry: z
+      .number()
+      .int()
+      .nonnegative()
+      .optional()
+      .describe('Airmen with a blank primary country. Present when grouping by country.'),
   }),
   enrichment: {
     ...singleEnrichment,

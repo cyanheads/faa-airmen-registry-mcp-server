@@ -19,6 +19,7 @@ import { join, relative, sep } from 'node:path';
 import type BetterSqlite3 from 'better-sqlite3';
 import type { ServerConfig } from '../../config/server-config.js';
 import {
+  foldCity,
   foldName,
   importArchive,
   inspectDatabase,
@@ -58,7 +59,7 @@ interface BunDatabase extends SnapshotDatabase {
   function(
     name: string,
     options: { deterministic: boolean },
-    implementation: (value: string) => string,
+    implementation: (value: string) => string | null,
   ): void;
 }
 const bunModule: string = 'bun:sqlite';
@@ -108,6 +109,10 @@ function notInitialized(): MirrorError {
   );
 }
 
+function cityKey(city: string | null): string | null {
+  return city === null ? null : foldCity(city);
+}
+
 async function openReadonly(path: string): Promise<ReadonlyConnection> {
   // Darwin's system SQLite can invalidate an open database after unlink. Hold a shared lock
   // on that platform so online retirement can discover active readers without a writable lease file.
@@ -115,6 +120,7 @@ async function openReadonly(path: string): Promise<ReadonlyConnection> {
     const { Database }: BunSqlite = await import(bunModule);
     const db = new Database(path, { readonly: true, create: false });
     db.function('faa_fold_name', { deterministic: true }, foldName);
+    db.function('faa_fold_city', { deterministic: true }, cityKey);
     if (process.platform === 'darwin') db.exec('BEGIN');
     return { prepare: db.prepare.bind(db), close: () => db.close(true) };
   }
@@ -125,6 +131,7 @@ async function openReadonly(path: string): Promise<ReadonlyConnection> {
     timeout: 0,
   });
   db.function('faa_fold_name', { deterministic: true }, foldName);
+  db.function('faa_fold_city', { deterministic: true }, cityKey);
   if (process.platform === 'darwin') db.exec('BEGIN');
   return {
     prepare: <T>(sql: string) => {

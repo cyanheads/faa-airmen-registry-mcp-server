@@ -1,6 +1,7 @@
 /** Canonical tool fixtures and lossless content decoding for contract tests. */
 import { checkMedicalStatusTool } from '../../src/mcp-server/tools/definitions/check-medical-status.tool.js';
 import { countAirmenTool } from '../../src/mcp-server/tools/definitions/count-airmen.tool.js';
+import { getStatisticsTool } from '../../src/mcp-server/tools/definitions/get-statistics.tool.js';
 import { getTypeRatingsTool } from '../../src/mcp-server/tools/definitions/get-type-ratings.tool.js';
 import { listReferenceTool } from '../../src/mcp-server/tools/definitions/list-reference.tool.js';
 import { searchInstructorsTool } from '../../src/mcp-server/tools/definitions/search-instructors.tool.js';
@@ -16,6 +17,7 @@ export const tools = [
   verifyRemotePilotTool,
   listReferenceTool,
   countAirmenTool,
+  getStatisticsTool,
 ] as const;
 /** Schema-valid representative inputs with populated result paths. */
 export const inputs = [
@@ -26,6 +28,7 @@ export const inputs = [
   { mode: 'id', uniqueId: 'A9999999' },
   { topic: 'certificate_types', limit: 50 },
   { groupBy: 'state' },
+  { measure: 'held', certificate: 'airline_transport' },
 ] as const;
 
 /** Decode JSON fences, honoring variable fence lengths around source backticks. */

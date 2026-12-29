@@ -5,7 +5,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getAirmenRegistryService } from '@/services/airmen/airmen-registry-service.js';
-import { INSTRUCTOR_RATING_MAP } from '@/services/airmen/reference.js';
+import { INSTRUCTOR_DATE, INSTRUCTOR_RATING_MAP } from '@/services/airmen/reference.js';
 import { formatResult, listTrailer } from '../render.js';
 import {
   airmanSchema,
@@ -17,10 +17,9 @@ import {
   ratingCode,
 } from '../schemas.js';
 
-/** Find releasable flight and ground instructor certificate records by name, state, and rating codes. Supply at least one name, state, city, ZIP, or rating filter. City and ZIP filters require operator-enabled location access. While the operator's personal-data redaction is on (the default), lastName and firstName are both required, nameMatch prefix and city or ZIP filters are rejected, and city and ZIP are withheld. Legacy expiry fields do not establish instructor currency; CFI certificates no longer expire under the December 2024 rule. */
+/** Read qualifying instructor certificates without deriving current privileges. */
 export const searchInstructorsTool = tool('faa_airmen_search_instructors', {
-  description:
-    "Find releasable flight and ground instructor certificate records by name, state, and rating codes. Supply at least one name, state, city, ZIP, or rating filter. City and ZIP filters require operator-enabled location access. While the operator's personal-data redaction is on (the default), lastName and firstName are both required, nameMatch prefix and city or ZIP filters are rejected, and city and ZIP are withheld. Legacy expiry fields do not establish instructor currency; CFI certificates no longer expire under the December 2024 rule.",
+  description: `Find releasable flight and ground instructor certificate records by name, state, and rating codes. Supply at least one name, state, city, ZIP, or rating filter. City and ZIP filters require operator-enabled location access. While the operator's personal-data redaction is on (the default), lastName and firstName are both required, nameMatch prefix and city or ZIP filters are rejected, and city and ZIP are withheld. ${INSTRUCTOR_DATE} https://amsrvs.registry.faa.gov/airmeninquiry/`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   input: z
     .object({
