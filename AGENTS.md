@@ -2,9 +2,9 @@
 
 **Server:** faa-airmen-registry-mcp-server
 **Version:** 0.4.1
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
-**Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.29`
+**Engines:** Bun ≥1.5.0, Node ≥24.0.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.6.0
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -18,8 +18,9 @@
 - `FAA_AIRMEN_REDACT_PII` is on by default for every transport and applies at serving time only; it never changes what the mirror imports. While on, name-mode searches need both `lastName` and `firstName`, `nameMatch: "prefix"` and `city`/`zipCode` filters are refused, city and ZIP are omitted from output even with `FAA_AIRMEN_INCLUDE_LOCATION=true`, and `faa_airmen_check_medical_status` refuses every call. `faa_airmen_count_airmen` also refuses `includeMedicalBreakdown: true`. Refusals carry the reason `pii_redacted`, and every successful response carries `piiRedacted`. A personal local install that wants the full surface sets `FAA_AIRMEN_REDACT_PII=false`.
 - Medical fields are informational FAA snapshot records. Never infer medical fitness, current operational privileges, instructor currency, or Part 107 recurrent-training currency.
 - Register `firstName`, `lastName`, `uniqueId`, `city`, and `zipCode` as sensitive fields before `createApp()` so opt-in failure-payload logs redact them in both serving modes.
-- A missing airman is absent from the releasable snapshot, not evidence that a person is unlicensed.
-- Raw FAA data and real personal fixtures must never be committed or packaged. Keep mirror data under `/data/`, excluded from Git, npm, MCPB, and Docker context; tests use synthetic identities.
+- The FAA file holds only active certificates and omits airmen who withhold their address. Never infer the cause of a miss or a person’s licensing status.
+- For flight instructors (`F`) only, `legacyExpireDateRaw` (MMDDYYYY) records certificate expiration for certificates issued before December 1, 2024. Those issued on or after that date have no expiration under [14 CFR 61.19(d)](https://www.ecfr.gov/current/title-14/section-61.19). The field then indicates the end of the [61.197](https://www.ecfr.gov/current/title-14/section-61.197) recent experience period. The file omits issue dates. Never infer the issue date, applicable rule or currency from this value. Experience may have been renewed or reestablished since. Confirm with [FAA Airmen Inquiry](https://amsrvs.registry.faa.gov/airmeninquiry/).
+- Raw FAA files, mirror data and real personal fixtures must never be committed or packaged. Keep mirror data under `/data/`, excluded from Git, npm, MCPB, and Docker context; tests use synthetic identities.
 - `docs/idea.md` is private design input and must stay excluded from every publication surface.
 
 ---
@@ -57,7 +58,9 @@ Tailor suggestions to what's actually missing or stale — don't recite the full
 
 ## Patterns
 
-The tool definitions live in `src/mcp-server/tools/definitions/`. Use `verify-certificate.tool.ts` for paged identity lookup, `check-medical-status.tool.ts` for ID-only output, and `list-reference.tool.ts` for references that work before initialization. No resources or prompts are registered.
+The tool definitions live in `src/mcp-server/tools/definitions/`. Use `verify-certificate.tool.ts` for paged identity lookup, `check-medical-status.tool.ts` for ID-only output, and `list-reference.tool.ts` for references that work before initialization. Eight read-only tools are registered. The SDK serves `skills/faa-airmen-registry-guide/SKILL.md` as a skill resource. No prompts are registered.
+
+`get-statistics.tool.ts` reads packaged annual observations with `provenance: null` and 25 rows per page by default. Keep its table definitions and dates separate from `count-airmen.tool.ts`, which counts distinct people by primary state, FAA region or country. Model references enrich observed type designators only. Never substitute a model for a credential.
 
 Each handler calls `getAirmenRegistryService()`, passes `ctx` for cancellation, writes the returned enrichment with `ctx.enrich(result.enrichment)`, and returns `result.data`. Shared `formatResult` and the matching list/single trailer render every domain and enrichment value losslessly.
 
@@ -103,6 +106,14 @@ src/
   services/airmen/
     airmen-registry-service.ts
     airmen-mirror.ts
+    mirror-refresh-schedule.ts
+    mirror-refresh-worker.ts
+    airmen-statistics.ts
+    statistics-data.ts
+    aircraft-models.ts
+    type-ratings.ts
+    credential-filters.ts
+    name-predicate.ts
     importer.ts
     source.ts
     reference.ts
@@ -197,6 +208,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run build` | Compile TypeScript |
 | `bun run rebuild` | Clean + build |
 | `bun run clean` | Remove build artifacts |
+| `uv run --no-project scripts/generate-statistics.py <workbook.xlsx>` | Regenerate `src/services/airmen/statistics-data.ts` from the 2025 FAA workbook. Review table ranges and notes before changing editions. |
 | `bun run mirror:init` | Initialize the FAA snapshot through compiled Node CLI |
 | `bun run mirror:refresh` | Download and publish a replacement snapshot |
 | `bun run mirror:verify` | Check the published snapshot read-only |
@@ -226,7 +238,7 @@ Lifecycle scripts consume exported variables; Node does not load `.env` for the 
 
 ## Bundling
 
-`bun run bundle` produces a stdio `.mcpb` for Claude Desktop. `mcpb pack` reads `.mcpbignore`, not `.gitignore`, so every root path the bundle must not ship needs a root-anchored line there (`/docs/`, never `docs/`, which also strips `node_modules/*/docs/`); `lint:packaging` names each missing or unanchored line. `scripts/clean-mcpb.ts` then prunes development dependencies, dependency-shipped agent docs at a package root (the MCP SDK's runtime `dist/ext/skills/` ships), optional DuckDB platform packages, node-gyp build output beside a `binding.gyp`, build-only package files (including `better-sqlite3`'s `deps/` and `src/` C sources), and dependency test suites at package roots or in `*.test.*` and `*.spec.*` JavaScript and TypeScript files. It does not strip the required `better-sqlite3` loader or its compiled `*.node` binding: preserve those for Node consumers. The bundle contains the compiled lifecycle CLI but no FAA data; the operator initializes a separate persistent directory before lookup tools can read it. Client installation alone never imports a snapshot.
+`bun run bundle` produces a stdio `.mcpb` for Claude Desktop. `mcpb pack` reads `.mcpbignore`, not `.gitignore`, so every root path the bundle must not ship needs a root-anchored line there (`/docs/`, never `docs/`, which also strips `node_modules/*/docs/`); `lint:packaging` names each missing or unanchored line. `scripts/clean-mcpb.ts` then prunes development dependencies, dependency-shipped agent docs at a package root (the MCP SDK's runtime `dist/ext/skills/` ships), optional DuckDB platform packages, node-gyp build output beside a `binding.gyp`, build-only package files (including `better-sqlite3`'s `deps/` and `src/` C sources), and dependency test suites at package roots or in `*.test.*` and `*.spec.*` JavaScript and TypeScript files. It does not strip the required `better-sqlite3` loader or its compiled `*.node` binding: preserve those for Node consumers. The bundle contains the compiled lifecycle CLI, annual statistics and aircraft reference data. It carries no personal records. Snapshot queries require a separately initialized mirror.
 
 **Adding an env var requires both files:** `server.json` (registry discovery, `environmentVariables[]`) and `manifest.json` (bundle install UX, `mcp_config.env` + `user_config`). `lint:packaging` (run by `devcheck`) verifies the env var names match, that every `user_config` option is wired into `mcp_config.env` as `"X": "${user_config.X}"` (the host substitutes nothing else — `"${X}"` reaches the server as that literal string), and that an optional string option carries `"default": ""`.
 

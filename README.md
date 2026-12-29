@@ -1,13 +1,13 @@
 <div align="center">
   <h1>@cyanheads/faa-airmen-registry-mcp-server</h1>
   <p><b>Search FAA airmen certificates, ratings, and informational medical records via MCP. STDIO or Streamable HTTP.</b>
-  <div>7 Tools</div>
+  <div>8 Tools</div>
   </p>
 </div>
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.4.1-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/faa-airmen-registry-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/faa-airmen-registry-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/faa-airmen-registry-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.4.1-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/faa-airmen-registry-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.6.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/faa-airmen-registry-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/faa-airmen-registry-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.5.0-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -31,7 +31,7 @@
 
 FAA airmen certification records from the [Releasable Airmen Database](https://www.faa.gov/licenses_certificates/airmen_certification/releasable_airmen_download), served from a local snapshot. Resolve names to separate identity candidates, read pilot and non-pilot certificates with their ordered ratings, find flight and ground instructors and remote pilots, and read informational medical fields.
 
-Runs over stdio or Streamable HTTP, locally or at the hosted endpoint above. Self-hosted operators initialize the snapshot with the lifecycle CLI and can schedule subsequent refreshes on HTTP deployments. Registry lookups work offline.
+Runs over stdio or Streamable HTTP, locally or at the hosted endpoint above. Self-hosted operators initialize the snapshot with the lifecycle CLI and can schedule subsequent refreshes on HTTP deployments. Registry lookups work offline. The packaged annual FAA statistics work before initialization.
 
 ### Tools
 
@@ -43,14 +43,16 @@ Runs over stdio or Streamable HTTP, locally or at the hosted endpoint above. Sel
 | `faa_airmen_search_instructors` | Find flight and ground instructor records by name, state, and ratings |
 | `faa_airmen_verify_remote_pilot` | Find releasable remote pilot certificate records by name or Unique ID |
 | `faa_airmen_list_reference` | Read codes, interpretation guidance, observed type designators, and mirror status |
-| `faa_airmen_count_airmen` | Count people by primary state or FAA region, optionally filtered by credentials, without returning personal records |
+| `faa_airmen_count_airmen` | Count distinct people by primary state, FAA region or country, optionally filtered by credentials, without returning personal records |
+| `faa_airmen_get_statistics` | Read published annual holdings, original issuances, average ages and geographic totals |
 
 ## Capability reference
 
 ### `faa_airmen_verify_certificate` <sub>tool</sub>
 
-- `mode: "name"` requires `lastName`; `firstName`, `state`, `city`, and `zipCode` narrow it. `nameMatch` applies to each supplied name field: `words` (default) matches whole leading words, so `JOHN` finds the FIRST NAME `JOHN ROBERT` (FAA first names usually include middle names) and `SMITH` finds the LAST NAME `SMITH JR`; only a space separates words, so `SMITH` does not find `SMITH-JONES`. `exact` compares the whole field, and `prefix` matches from its beginning, mid-word included
-- Apostrophes and periods are ignored in name comparisons. With location enabled and redaction off, five ZIP digits match both the base ZIP and its ZIP+4 extensions. Nine digits select a single extension with or without the hyphen.
+- `mode: "name"` requires `lastName` and, by default, `firstName`. With redaction off `firstName` is optional. Filters for `state`, `city`, and `zipCode` narrow it. `nameMatch` applies to each supplied name field: `words` (default) matches whole leading words, so `JOHN` finds the FIRST NAME `JOHN ROBERT` (FAA first names usually include middle names) and `SMITH` finds the LAST NAME `SMITH JR`; only a space separates words, so `SMITH` does not find `SMITH-JONES`. `exact` compares the whole field, and `prefix` matches from its beginning, mid-word included
+- Name comparisons ignore accents, apostrophes and periods. Commas separate words and typographic dashes match hyphens. For Ä, Ö or Ü also try AE, OE or UE. Empty form values (`""`) for `nameMatch` or `instructorType` act like omitted selectors, including `nameMatch` in ID mode. Required selectors still reject blanks.
+- With location enabled and redaction off, city matching compares the whole city ignoring accents, punctuation and spaces. Initial St, Ste, Ft and Mt expand before another word, so `St.Louis` finds `Saint Louis`. Five ZIP digits include ZIP+4 extensions. Nine select one extension with or without the hyphen.
 - `mode: "id"` takes one `uniqueId`, an opaque A or C plus seven digits that is not a certificate number, and rejects name and location fields
 - `certificateType` (a type letter, its reference topic `certificate_types` description such as `remote pilot` or `flight_instructor` in any case, or `CFI`) selects people but returns all their certificates; people sharing a name stay separate candidates
 - `certificateLevel` (one letter from reference topic `certificate_levels`; requires `certificateType`), `ratingCodes` (1–11 codes from topic `ratings`), and `typeRatings` (1–11 designators from topic `type_ratings`, such as `B-737`) narrow candidates further. Every requested credential must sit on one certificate, and matches still return all their certificates. Repeats collapse. A bare code or designator matches any level, and `level/code` only that slot's level: `A/B-737` is a type rating held at ATP level, while `certificateLevel: "A"` with `B-737` asks for an ATP certificate carrying it at any level, `C/B-737` included
@@ -64,9 +66,28 @@ Runs over stdio or Streamable HTTP, locally or at the hosted endpoint above. Sel
 
 ### `faa_airmen_count_airmen` <sub>tool</sub>
 
-Group distinct people by `state` or `region`. To count ATPs with a 737 type rating in each state, send `{"groupBy":"state","certificateType":"P","certificateLevel":"A","typeRatings":["B-737"]}`. The certificate filters must match one certificate. Each person contributes once, using their primary BASIC record, and a missing geography count reconciles the groups with the total. The tool works with redaction on.
+Group distinct people by `state`, `region` or `country`. To count ATPs with a 737 type rating in each state, send `{"groupBy":"state","certificateType":"P","certificateLevel":"A","typeRatings":["B-737"]}`. The certificate filters must match one certificate. Each person contributes once, using their primary BASIC record, and the corresponding `noState`, `noRegion` or `noCountry` count reconciles the groups with the total. The tool works with redaction on.
 
-With redaction off, add `"includeMedicalBreakdown":true` to count combinations of reported medical class and the presence of four medical and BasicMed dates. Each person contributes one record, preferring the pilot file. Rows with `code: null` reconcile to `noState` or `noRegion`. The counts carry no raw dates and say nothing about validity or fitness.
+Country groups preserve FAA text, including historical names and truncations. A `state` filter restricts matches to primary US addresses, so only `USA` can appear when grouping those matches by country. An FAA region can span multiple countries.
+
+With redaction off, add `"includeMedicalBreakdown":true` to count combinations of reported medical class and the presence of four medical and BasicMed dates. Each person contributes one record, preferring the pilot file. Rows with `code: null` reconcile to `noState`, `noRegion` or `noCountry`. The counts carry no raw dates and say nothing about validity or fitness.
+
+---
+
+### `faa_airmen_get_statistics` <sub>tool</sub>
+
+Use the packaged [2025 U.S. Civil Airmen Statistics](https://www.faa.gov/data_research/aviation_data_statistics/civil_airmen_statistics) offline without a mirror. Omit `certificate` to discover categories for the required `measure`. Reuse a returned selector such as `airline_transport` instead of a registry letter.
+
+| Measure | FAA table | Period and filters |
+|:---|:---|:---|
+| `held` | 1 | Year-end holdings, 2016–2025 |
+| `issued` | 17 | Calendar-year original issuances, 2016–2025, excluding additional certificates |
+| `average_age` | 13 | Year-end average age in years, 2001–2025 |
+| `held_by_state` | 5, 14 | December 31, 2025 only. Optional two-letter `state`. `AK` selects the Alaskan Region total because there is no separate Alaska row |
+
+Only the three series accept inclusive `fromYear` and `toYear` within their published ranges. For all-category private, commercial or airline transport holdings, use Table 5 without a state. For example, `{"measure":"held_by_state","certificate":"airline_transport"}` returns 188,656 for `Total` (including outside the US) and 182,983 for `United States--Total`. Table 1 reports 181,742 in the Airplane group.
+
+Keep published totals separate even when tables differ. The workbook’s NOTES sheet defines active airplane pilots as holders of both an airman certificate and a valid medical certificate. Table 1, note 5 explains how the FAA counts glider pilots without a current medical. Table 14 counts cumulative dispatcher, mechanic, repairman, parachute rigger and ground instructor ratings for holders under 70. Preserve `N/Ap` separately from zero. Cite `sourceUrl`, table, period, group, area and unit. Snapshot `provenance` is null. The populations and dates differ, so never derive a snapshot coverage percentage.
 
 ---
 
@@ -88,11 +109,11 @@ With redaction off, add `"includeMedicalBreakdown":true` to count combinations o
 
 ### `faa_airmen_search_instructors` <sub>tool</sub>
 
-- Needs at least one of `lastName`, `firstName`, `state`, `city`, `zipCode`, or `ratingCodes`; `instructorType` is `flight` (F), `ground` (G), or `both` (default)
+- With redaction off, supply at least one of `lastName`, `firstName`, `state`, `city`, `zipCode`, or `ratingCodes`; `instructorType` is `flight` (F), `ground` (G), or `both` (default)
 - `ratingCodes` takes 1–11 codes from reference topic `ratings`, all required on the same certificate; repeats collapse. A bare code matches any source level, and `level/code` (the `raw` form results return, such as `F/INSTA`; the level is one letter) only that level. CFII is `INSTA`, `INSTH`, `INSTI`, or `INSTP` on F and MEI is `AME` or `ASME`; `INST`, `ADV`, and `BASIC` occur only on G
 - A zero result that sent `ratingCodes` with a name or location filter counts the instructors of the requested type those filters match without the codes: a positive count points to the rating codes, zero to the name and location filters. A rating-codes route after `CFII`, `MEI`, or one of their codes also names the alternatives; after an `instructorType: "ground"` search it says to send them with `flight` or `both`, since all of them sit on F
-- With `FAA_AIRMEN_REDACT_PII` on (the default), a name search needs both `lastName` and `firstName`, and `nameMatch: "prefix"`, `city`, and `zipCode` are refused with `pii_redacted`; city and ZIP are omitted from results
-- Matches carry their complete qualifying `instructorCertificates`. Legacy expiry fields don't establish currency, and CFI certificates no longer expire under the December 2024 rule
+- With `FAA_AIRMEN_REDACT_PII` on (the default), every instructor search needs both `lastName` and `firstName`, and `nameMatch: "prefix"`, `city`, and `zipCode` are refused with `pii_redacted`; city and ZIP are omitted from results
+- Matches carry their complete qualifying `instructorCertificates`. For flight instructors (`F`) only, `legacyExpireDateRaw` (MMDDYYYY) records certificate expiration for certificates issued before December 1, 2024. Those issued on or after that date have no expiration under [14 CFR 61.19(d)](https://www.ecfr.gov/current/title-14/section-61.19). The field then indicates the end of the [61.197](https://www.ecfr.gov/current/title-14/section-61.197) recent experience period. The file omits issue dates. Never infer the issue date, applicable rule or currency from this value. Experience may have been renewed or reestablished since. Confirm with [FAA Airmen Inquiry](https://amsrvs.registry.faa.gov/airmeninquiry/).
 
 ---
 
@@ -107,7 +128,8 @@ With redaction off, add `"includeMedicalBreakdown":true` to count combinations o
 ### `faa_airmen_list_reference` <sub>tool</sub>
 
 - `topic` is `certificate_types`, `certificate_levels`, `ratings`, `type_ratings`, `identifiers`, `medical_guidance`, or `mirror_status`; the four vocabulary topics take a case-insensitive `filter` of up to 80 characters
-- Static topics and `mirror_status` answer before a snapshot exists; `type_ratings` lists the designators observed in the imported snapshot
+- Vocabulary filters match substrings across code and description, and within each field ignoring spaces and hyphens (`B737`, `multi-engine`). A lone hyphen stays literal.
+- Static topics and `mirror_status` work before initialization. `type_ratings` lists only observed designators. Search by civil model (`MD-88` → `DC-9`) and check the holder and conditions from [FAA Figure 5-88](https://registry.faa.gov/TypeRatings/) where available. Model 525 distinguishes `CE-525` (second in command required) from `CE-525S` (single pilot). An unknown `typeRatings` value matching a whole model name can suggest observed designators in `invalid_filter`. Choose explicitly.
 - `mirror_status` returns `mirrorStatus.state` (`missing`, `ready`, `unavailable`), `refreshState` (`idle`, `running`, `failed`, or `unreadable` when `REFRESH.json` can't be read or isn't a valid refresh record; removing it is safe, and the next refresh rewrites it), `lastRefreshFailure` (the stage of a refresh that didn't complete, such as `acquisition`, `validation`, `disk`, `cancelled`, `timeout`, or `interrupted` for one whose process ended without recording a result), and the latest generation's provenance, without filesystem paths
 - The full `mirrorStatus.provenance` can include `fileCreationDate`, `uploadDate` and `nextUploadDate` from the FAA page at import. See [Snapshot dates](./docs/snapshot.md#snapshot-dates).
 
@@ -118,15 +140,15 @@ Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): s
 FAA-specific:
 
 - Offline SQLite lookups over the four monthly source files (`PILOT_BASIC`, `NONPILOT_BASIC`, `PILOT_CERT`, `NONPILOT_CERT`), joined by FAA Unique ID, keeping every distinct certificate and differing identity variant
-- Street addresses are discarded before anything is stored. City and ZIP import, output, and filtering need `FAA_AIRMEN_INCLUDE_LOCATION=true`; state is always available
+- Street addresses are discarded before anything is stored. City and ZIP import, output, and filtering need `FAA_AIRMEN_INCLUDE_LOCATION=true`. State filtering is always available.
 - Serving-time redaction is on by default (`FAA_AIRMEN_REDACT_PII`, only `false` turns it off): name searches need first and last name, `prefix` matching and city/ZIP filters are refused, city and ZIP are omitted from output, and `faa_airmen_check_medical_status` refuses every call. `faa_airmen_count_airmen` also refuses `includeMedicalBreakdown: true`. Refusals carry the reason `pii_redacted`, every successful response carries `piiRedacted`, and the mirror import is unaffected
 - The `faa-airmen-registry-mirror` CLI downloads and validates each snapshot into an immutable generation; a failed refresh leaves the last complete one serving
-- The FAA omits airmen who withhold address release and publishes no certificate numbers or recurrent-training dates. A miss is not evidence that someone is uncertificated, and a match is not a current-privilege determination; use the [FAA's official services](https://www.faa.gov/licenses_certificates/airmen_certification) for authoritative answers
+- The FAA file holds only active certificates and excludes airmen who withhold their address. It omits certificate numbers and recurrent-training dates. Neither presence nor absence proves current privileges or explains an individual miss. Use the [FAA’s official services](https://www.faa.gov/licenses_certificates/airmen_certification) for authoritative answers.
 
 Agent-friendly output:
 
 - Provenance on every snapshot-backed response: source name, snapshot month, source age with a `stale` flag, generation ID, and the generation's location import policy, plus the normalized `appliedFilters`; `faa_airmen_list_reference` topic `mirror_status` returns the full record, including hashes, row counts, and source-quality warning counts
-- List tools default to 10 complete people or reference entries. A `limit` above 500 returns up to 500 with a notice. Follow `nextOffset` while `hasMore` is true, including past 10,000. If `provenance.generationId` changes, restart at offset 0. In strict mode, `atPagingCap: true` means you need narrower filters to reach the remaining entries.
+- List tools default to 10 complete people or reference entries, or 25 annual observations. A `limit` above 500 returns up to 500 with a notice. Follow `nextOffset` while `hasMore` is true, including past 10,000. If `provenance.generationId` changes, restart at offset 0. In strict mode, `atPagingCap: true` means you need narrower filters to reach the remaining entries.
 - A published Agent Skill, `faa-airmen-registry-guide`, served over MCP as `skill://faa-airmen-registry-guide/SKILL.md` and shipped in the plugin, npm package, `.mcpb`, and image: mapping CFII, MEI, ATP, and type-rating shorthand to codes, one call per alternative code, name matches that miss silently, reading each rating at its own level, and the stop rule before reporting a credential absent
 - Typed failures that name the next call: `mirror_missing`, `location_access_disabled`, `pii_redacted`, `invalid_filter`, and the other declared reasons each carry a recovery step. A validation failure names the field and its expected form (`state must be a two-letter USPS state, territory, or military code.`), never the value, and empty pages still return totals and guidance
 
@@ -140,7 +162,7 @@ claude mcp add --transport http faa-airmen-registry-mcp-server https://faa-airme
 
 The hosted instance runs with redaction on: name searches need both first and last names, `nameMatch: "prefix"` and city/ZIP searches are refused, and medical lookups and medical breakdowns are unavailable. Whole leading words remain supported by the default `words` matching. For the full surface, self-host with `FAA_AIRMEN_REDACT_PII=false`.
 
-Or run it locally. A local install serves its own snapshot, so build it before connecting a client:
+For local registry queries, initialize the snapshot first. Annual statistics and static references skip this step.
 
 ```sh
 export FAA_AIRMEN_MIRROR_DIR="$HOME/.local/share/faa-airmen-registry-mcp-server"
@@ -206,7 +228,7 @@ When enabled, the server sends tool-call counts, failure types, latency, server 
 
 ### Local development
 
-Requires [Bun v1.4.4](https://bun.sh/) or higher (or Node.js v24+) and about 3 GB of persistent local storage for the snapshot; network access is needed only for `init` and `refresh`. Under Node, `better-sqlite3` loads prebuilt bindings for macOS, Linux, and Windows on x64 and arm64 with no compiler step. Execution is tested on macOS under Node and Bun.
+Requires [Bun v1.5.0](https://bun.sh/) or higher (or Node.js v24+) and about 3 GB of persistent local storage for the snapshot; network access is needed only for `init` and `refresh`. Under Node, `better-sqlite3` loads prebuilt bindings for macOS, Linux, and Windows on x64 and arm64 with no compiler step. Execution is tested on macOS under Node and Bun.
 
 - **Clone and install:**
 

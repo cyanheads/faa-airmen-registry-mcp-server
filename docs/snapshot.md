@@ -1,6 +1,6 @@
 # Snapshot lifecycle
 
-A self-hosted server reads FAA airmen data from a local SQLite snapshot. The `faa-airmen-registry-mirror` CLI can build it manually, and HTTP deployments can opt in to scheduled refresh. The CLI and the server share `FAA_AIRMEN_MIRROR_DIR`. Both default to the platform user-data directory.
+A self-hosted server reads FAA airmen data from a local SQLite snapshot. The `faa-airmen-registry-mirror` CLI can build it manually, and HTTP deployments can opt in to scheduled refresh. The CLI and the server share `FAA_AIRMEN_MIRROR_DIR`. Both default to the platform user-data directory. The packaged annual statistics and static reference topics work without this snapshot. Refreshing the mirror leaves those datasets unchanged.
 
 ## Commands
 

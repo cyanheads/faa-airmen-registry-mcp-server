@@ -15,7 +15,7 @@
   "interface": {
     "displayName": "faa-airmen-registry-mcp-server",
     "shortDescription": "Search FAA airmen certificates, ratings, and informational medical records via MCP. STDIO or Streamable HTTP.",
-    "longDescription": "Search a local FAA releasable snapshot for airmen certificates, complete ratings, instructor records, remote pilot records, and informational medical fields. Six read-only tools preserve source provenance and distinguish identity candidates without asserting current privileges or fitness. Initialize and refresh the mirror separately with the operator CLI; no API key is required. Street addresses are discarded, and city and ZIP access requires explicit operator opt-in.",
+    "longDescription": "Search the local FAA releasable snapshot for airmen, certificates, ratings, instructors, remote pilots and informational medical fields. Count people by state, region or country. Read published annual FAA statistics offline without a mirror. The eight read-only tools preserve source provenance and distinguish candidates without asserting current privileges or fitness. Initialize and refresh the mirror separately with the operator CLI. No API key is required. Street addresses are discarded. City and ZIP access requires operator opt-in.",
     "developerName": "cyanheads",
     "category": "data",
     "capabilities": ["Read"],
