@@ -1,6 +1,6 @@
 # faa-airmen-registry-mcp-server - Directory Structure
 
-Generated on: 2026-12-20 01:51:23
+Generated on: 2026-12-29 04:37:57
 
 ```text
 faa-airmen-registry-mcp-server/
@@ -28,6 +28,7 @@ faa-airmen-registry-mcp-server/
 │   ├── 0.2.x/
 │   ├── 0.3.x/
 │   ├── 0.4.x/
+│   ├── 0.5.x/
 │   └── template.md
 ├── docs/
 │   ├── design.md
@@ -132,11 +133,11 @@ faa-airmen-registry-mcp-server/
 │   ├── clean-mcpb.ts
 │   ├── clean.ts
 │   ├── devcheck.ts
+│   ├── generate-statistics.py
 │   ├── install-otel.ts
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -157,6 +158,7 @@ faa-airmen-registry-mcp-server/
 │   │       ├── definitions/
 │   │       │   ├── check-medical-status.tool.ts
 │   │       │   ├── count-airmen.tool.ts
+│   │       │   ├── get-statistics.tool.ts
 │   │       │   ├── get-type-ratings.tool.ts
 │   │       │   ├── list-reference.tool.ts
 │   │       │   ├── search-instructors.tool.ts
@@ -166,16 +168,21 @@ faa-airmen-registry-mcp-server/
 │   │       └── schemas.ts
 │   ├── services/
 │   │   └── airmen/
+│   │       ├── aircraft-models.ts
 │   │       ├── airmen-mirror.ts
 │   │       ├── airmen-registry-service.ts
+│   │       ├── airmen-statistics.ts
 │   │       ├── contracts.ts
 │   │       ├── credential-filters.ts
 │   │       ├── importer.ts
 │   │       ├── mirror-error.ts
 │   │       ├── mirror-refresh-schedule.ts
 │   │       ├── mirror-refresh-worker.ts
+│   │       ├── name-predicate.ts
 │   │       ├── reference.ts
 │   │       ├── source.ts
+│   │       ├── statistics-data.ts
+│   │       ├── type-ratings.ts
 │   │       └── types.ts
 │   └── index.ts
 ├── tests/
@@ -194,12 +201,17 @@ faa-airmen-registry-mcp-server/
 │   │   ├── airmen-tools-contract.test.ts
 │   │   ├── count-airmen.test.ts
 │   │   ├── credential-filters.test.ts
+│   │   ├── get-statistics.test.ts
 │   │   ├── mirror-cli.test.ts
 │   │   └── mirror-refresh-schedule.test.ts
 │   ├── prompts/
 │   ├── resources/
 │   ├── scripts/
-│   │   └── mcpb-agent-docs.test.ts
+│   │   ├── mcpb-agent-docs.test.ts
+│   │   └── test_generate_statistics.py
+│   ├── services/
+│   │   └── airmen/
+│   │       └── identity-keys.test.ts
 │   ├── smoke/
 │   └── tools/
 │       └── airmen-render.test.ts

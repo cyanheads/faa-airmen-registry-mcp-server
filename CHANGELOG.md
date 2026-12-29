@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.5.0](changelog/0.5.x/0.5.0.md) — 2026-12-28 · ⚠️ Breaking
+
+Read FAA annual statistics offline and count airmen by country in a local snapshot.
+
 ## [0.4.1](changelog/0.4.x/0.4.1.md) — 2026-12-19
 
 List tools return up to 500 entries per page and let you follow matches past offset 10,000 by default.
